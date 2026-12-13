@@ -46,6 +46,9 @@ pub struct UnixProxy {
     last_tx_cnt_sent: Wrapping<u32>,
     push_cnt: Wrapping<u32>,
     rx_cnt: Wrapping<u32>,
+    /// The host end shut down its write side (recv() returned 0). The guest was sent
+    /// VSOCK_OP_SHUTDOWN(SEND); data from the guest is still delivered to the host.
+    host_eof: bool,
 }
 
 fn proxy_fd_create(id: u64) -> Result<OwnedFd, ProxyError> {
@@ -117,6 +120,7 @@ impl UnixProxy {
             peer_buf_alloc: 0,
             peer_fwd_cnt: Wrapping(0),
             path,
+            host_eof: false,
             tx_cnt: Wrapping(0),
             last_tx_cnt_sent: Wrapping(0),
             push_cnt: Wrapping(0),
@@ -155,6 +159,7 @@ impl UnixProxy {
             peer_fwd_cnt: Wrapping(0),
             push_cnt: Wrapping(0),
             path: Default::default(),
+            host_eof: false,
         }
     }
 
@@ -233,7 +238,7 @@ impl UnixProxy {
                         debug!("recv rx_cnt={}", self.rx_cnt);
                         RecvPkt::Read(cnt)
                     } else {
-                        RecvPkt::Close
+                        RecvPkt::Eof
                     }
                 }
                 Err(e) => {
@@ -270,6 +275,10 @@ impl UnixProxy {
                     }
                     RecvPkt::Close => {
                         self.status = ProxyStatus::Closed;
+                        0
+                    }
+                    RecvPkt::Eof => {
+                        self.host_eof = true;
                         0
                     }
                     RecvPkt::Error => 0,
@@ -429,6 +438,16 @@ impl Proxy for UnixProxy {
                     sent as i32
                 }
                 Err(err) => {
+                    if matches!(err, Errno::EPIPE | Errno::ECONNRESET) && self.status != ProxyStatus::Closed {
+                        // The host end is gone: reset the guest's connection instead of
+                        // dropping its data until it runs out of credit.
+                        debug!("sendmsg: host end closed, sending reset: id={}", self.id);
+                        self.push_reset();
+                        self.status = ProxyStatus::Closed;
+                        update.signal_queue = true;
+                        update.polling = Some((self.id, self.fd.as_raw_fd(), EventSet::empty()));
+                        update.remove_proxy = ProxyRemoval::Deferred;
+                    }
                     #[cfg(target_os = "macos")]
                     let errno = -linux_errno_raw(err as i32);
 
@@ -623,6 +642,22 @@ impl Proxy for UnixProxy {
                         fwd_cnt: self.tx_cnt.0,
                     };
                     update.push_credit_req = Some(rx);
+                }
+
+                if self.host_eof && self.status == ProxyStatus::Connected {
+                    // Half-close: tell the guest the host is done sending, stop polling
+                    // the host socket for input, and keep forwarding the guest's data.
+                    debug!("process_event: host EOF, sending shutdown(SEND): id={}", self.id);
+                    let rx = MuxerRx::Shutdown {
+                        local_port: self.local_port,
+                        peer_port: self.peer_port,
+                        flags: uapi::VSOCK_FLAGS_SHUTDOWN_SEND,
+                        fwd_cnt: self.tx_cnt.0,
+                    };
+                    push_packet(self.cid, rx, &self.rxq, &self.queue, &self.mem);
+                    update.signal_queue = true;
+                    update.polling = Some((self.id(), self.fd.as_raw_fd(), EventSet::empty()));
+                    return update;
                 }
 
                 if self.status == ProxyStatus::Closed {

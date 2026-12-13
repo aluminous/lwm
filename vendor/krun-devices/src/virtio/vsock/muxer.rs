@@ -34,6 +34,13 @@ pub enum MuxerRx {
         local_port: u32,
         peer_port: u32,
     },
+    /// VSOCK_OP_SHUTDOWN: the host side won't send (and/or receive) any more.
+    Shutdown {
+        local_port: u32,
+        peer_port: u32,
+        flags: u32,
+        fwd_cnt: u32,
+    },
     GetnameResponse {
         local_port: u32,
         peer_port: u32,

@@ -77,6 +77,11 @@ enum Cmd {
         #[arg(last = true)]
         cmd: Vec<String>,
     },
+    /// Show published ports, and any that couldn't be published on the host
+    Ports {
+        #[arg(default_value = "default")]
+        name: String,
+    },
     /// Print the environment for the docker CLI: eval "$(lwm env)"
     Env {
         #[arg(default_value = "default")]
@@ -121,6 +126,7 @@ fn real_main(cli: Cli) -> Result<()> {
         Cmd::Stop { name } => stop(&Machine::new(&name)?),
         Cmd::List => list(),
         Cmd::Shell { name, cmd } => shell(&name, cmd),
+        Cmd::Ports { name } => ports(&name),
         Cmd::Env { name } => {
             let m = Machine::new(&name)?;
             m.config()?;
@@ -322,5 +328,35 @@ fn rm(name: &str, force: bool) -> Result<()> {
             .status();
     }
     eprintln!("removed {name}");
+    Ok(())
+}
+
+fn ports(name: &str) -> Result<()> {
+    let m = Machine::new(name)?;
+    m.config()?;
+    if m.pid().is_none() {
+        bail!("{name} is not running");
+    }
+    let doc: serde_json::Value = match std::fs::read(m.sock("ports.json")) {
+        Ok(b) => serde_json::from_slice(&b)?,
+        Err(_) => serde_json::json!({}),
+    };
+    let show = |v: &serde_json::Value| {
+        let host = v["host"].as_str().unwrap_or("");
+        let host = if host.starts_with(':') { format!("*{host}") } else { host.to_string() };
+        format!("{:<22} {:<4}", host, v["proto"].as_str().unwrap_or(""))
+    };
+    println!("{:<22} {:<4} STATUS", "HOST", "PROTO");
+    for v in doc["published"].as_array().into_iter().flatten() {
+        println!("{} published", show(v));
+    }
+    let mut failed = false;
+    for v in doc["failed"].as_array().into_iter().flatten() {
+        println!("{} FAILED: {}", show(v), v["error"].as_str().unwrap_or(""));
+        failed = true;
+    }
+    if failed {
+        std::process::exit(1);
+    }
     Ok(())
 }

@@ -1,8 +1,7 @@
-diff --git a/src/devices/src/virtio/balloon/macos.rs b/src/devices/src/virtio/balloon/macos.rs
-index 262755c..788381a 100644
---- a/src/devices/src/virtio/balloon/macos.rs
-+++ b/src/devices/src/virtio/balloon/macos.rs
-@@ -67,9 +67,10 @@ impl FreePageReclaim {
+diff -ruN --exclude=lwm.patch --exclude=LWM-PATCHES.md --exclude=LICENSE --exclude=.cargo_vcs_info.json a/src/virtio/balloon/macos.rs krun-devices/src/virtio/balloon/macos.rs
+--- a/src/virtio/balloon/macos.rs	2006-07-24 10:21:28
++++ b/src/virtio/balloon/macos.rs	2026-12-13 19:51:43
+@@ -67,9 +67,10 @@
          head: u16,
          ranges: Vec<FreeRange>,
      ) -> bool {
@@ -14,10 +13,11 @@ index 262755c..788381a 100644
          })
      }
  
-@@ -676,3 +677,18 @@ mod tests {
+@@ -675,4 +676,19 @@
+         }
          assert!(dev.worker.try_recv().is_err());
      }
- }
++}
 +
 +/// How ranges that can't be replaced are given back. MADV_FREE leaves the pages in the
 +/// process's footprint until the system steals them; MADV_FREE_REUSABLE (what malloc uses)
@@ -32,12 +32,11 @@ index 262755c..788381a 100644
 +        }
 +        _ => libc::MADV_FREE,
 +    })
-+}
-diff --git a/src/devices/src/virtio/fs/macos/passthrough.rs b/src/devices/src/virtio/fs/macos/passthrough.rs
-index 0588e5d..979306e 100644
---- a/src/devices/src/virtio/fs/macos/passthrough.rs
-+++ b/src/devices/src/virtio/fs/macos/passthrough.rs
-@@ -2743,35 +2743,32 @@ impl FileSystem for PassthroughFs {
+ }
+diff -ruN --exclude=lwm.patch --exclude=LWM-PATCHES.md --exclude=LICENSE --exclude=.cargo_vcs_info.json a/src/virtio/fs/macos/passthrough.rs krun-devices/src/virtio/fs/macos/passthrough.rs
+--- a/src/virtio/fs/macos/passthrough.rs	2006-07-24 10:21:28
++++ b/src/virtio/fs/macos/passthrough.rs	2026-12-13 19:51:43
+@@ -2743,35 +2743,32 @@
              return Err(linux_error(io::Error::from_raw_os_error(libc::ENOSYS)));
          }
  
@@ -60,10 +59,9 @@ index 0588e5d..979306e 100644
          let guest_addr = guest_shm_base + moffset;
  
 -        debug!("setupmapping: ino {inode:?} guest_addr={guest_addr:x} len={len}");
--
--        let file = self.open_inode(inode, open_flags)?;
 +        debug!("setupmapping: ino {inode:?} guest_addr={guest_addr:x} len={len} flags={flags:#x}");
-+
+ 
+-        let file = self.open_inode(inode, open_flags)?;
 +        // The worker maps every DAX window into the guest read/write/exec, and HVF refuses
 +        // that for a PROT_READ mapping (HV_ERROR), which is what a read-only window used to
 +        // get. So map the file writable, MAP_SHARED, whatever the guest asked for; a file the
@@ -87,3 +85,172 @@ index 0588e5d..979306e 100644
                  fd,
                  foffset as libc::off_t,
              )
+diff -ruN --exclude=lwm.patch --exclude=LWM-PATCHES.md --exclude=LICENSE --exclude=.cargo_vcs_info.json a/src/virtio/vsock/muxer.rs krun-devices/src/virtio/vsock/muxer.rs
+--- a/src/virtio/vsock/muxer.rs	2006-07-24 10:21:28
++++ b/src/virtio/vsock/muxer.rs	2026-12-13 20:35:37
+@@ -34,6 +34,13 @@
+         local_port: u32,
+         peer_port: u32,
+     },
++    /// VSOCK_OP_SHUTDOWN: the host side won't send (and/or receive) any more.
++    Shutdown {
++        local_port: u32,
++        peer_port: u32,
++        flags: u32,
++        fwd_cnt: u32,
++    },
+     GetnameResponse {
+         local_port: u32,
+         peer_port: u32,
+diff -ruN --exclude=lwm.patch --exclude=LWM-PATCHES.md --exclude=LICENSE --exclude=.cargo_vcs_info.json a/src/virtio/vsock/muxer_rxq.rs krun-devices/src/virtio/vsock/muxer_rxq.rs
+--- a/src/virtio/vsock/muxer_rxq.rs	2006-07-24 10:21:28
++++ b/src/virtio/vsock/muxer_rxq.rs	2026-12-13 20:35:37
+@@ -107,6 +107,23 @@
+                 .set_buf_alloc(0)
+                 .set_fwd_cnt(0);
+         }
++        MuxerRx::Shutdown {
++            local_port,
++            peer_port,
++            flags,
++            fwd_cnt,
++        } => {
++            pkt.set_op(uapi::VSOCK_OP_SHUTDOWN)
++                .set_src_cid(uapi::VSOCK_HOST_CID)
++                .set_dst_cid(cid)
++                .set_src_port(local_port)
++                .set_dst_port(peer_port)
++                .set_len(0)
++                .set_type(uapi::VSOCK_TYPE_STREAM)
++                .set_flags(flags)
++                .set_buf_alloc(defs::CONN_TX_BUF_SIZE as u32)
++                .set_fwd_cnt(fwd_cnt);
++        }
+         MuxerRx::ConnResponse {
+             local_port,
+             peer_port,
+diff -ruN --exclude=lwm.patch --exclude=LWM-PATCHES.md --exclude=LICENSE --exclude=.cargo_vcs_info.json a/src/virtio/vsock/proxy.rs krun-devices/src/virtio/vsock/proxy.rs
+--- a/src/virtio/vsock/proxy.rs	2006-07-24 10:21:28
++++ b/src/virtio/vsock/proxy.rs	2026-12-13 20:35:57
+@@ -11,6 +11,8 @@
+ #[derive(Debug)]
+ pub enum RecvPkt {
+     Close,
++    /// The peer shut down its write side: no more data, but the connection stays open.
++    Eof,
+     Error,
+     Read(usize),
+     WaitForCredit,
+diff -ruN --exclude=lwm.patch --exclude=LWM-PATCHES.md --exclude=LICENSE --exclude=.cargo_vcs_info.json a/src/virtio/vsock/tsi_dgram.rs krun-devices/src/virtio/vsock/tsi_dgram.rs
+--- a/src/virtio/vsock/tsi_dgram.rs	2006-07-24 10:21:28
++++ b/src/virtio/vsock/tsi_dgram.rs	2026-12-13 20:36:14
+@@ -205,7 +205,7 @@
+                         pkt.set_len(cnt as u32);
+                         pkt.hdr().len() + cnt
+                     }
+-                    RecvPkt::Close => {
++                    RecvPkt::Close | RecvPkt::Eof => {
+                         self.status = ProxyStatus::Closed;
+                         0
+                     }
+diff -ruN --exclude=lwm.patch --exclude=LWM-PATCHES.md --exclude=LICENSE --exclude=.cargo_vcs_info.json a/src/virtio/vsock/tsi_stream.rs krun-devices/src/virtio/vsock/tsi_stream.rs
+--- a/src/virtio/vsock/tsi_stream.rs	2006-07-24 10:21:28
++++ b/src/virtio/vsock/tsi_stream.rs	2026-12-13 20:36:04
+@@ -351,7 +351,7 @@
+                         pkt.set_len(cnt as u32);
+                         pkt.hdr().len() + cnt
+                     }
+-                    Ok(RecvPkt::Close) => {
++                    Ok(RecvPkt::Close) | Ok(RecvPkt::Eof) => {
+                         self.host_read_closed = true;
+                         self.init_data_pkt(&mut pkt);
+                         pkt.set_op(uapi::VSOCK_OP_SHUTDOWN)
+diff -ruN --exclude=lwm.patch --exclude=LWM-PATCHES.md --exclude=LICENSE --exclude=.cargo_vcs_info.json a/src/virtio/vsock/unix.rs krun-devices/src/virtio/vsock/unix.rs
+--- a/src/virtio/vsock/unix.rs	2006-07-24 10:21:28
++++ b/src/virtio/vsock/unix.rs	2026-12-13 20:35:57
+@@ -46,6 +46,9 @@
+     last_tx_cnt_sent: Wrapping<u32>,
+     push_cnt: Wrapping<u32>,
+     rx_cnt: Wrapping<u32>,
++    /// The host end shut down its write side (recv() returned 0). The guest was sent
++    /// VSOCK_OP_SHUTDOWN(SEND); data from the guest is still delivered to the host.
++    host_eof: bool,
+ }
+ 
+ fn proxy_fd_create(id: u64) -> Result<OwnedFd, ProxyError> {
+@@ -117,6 +120,7 @@
+             peer_buf_alloc: 0,
+             peer_fwd_cnt: Wrapping(0),
+             path,
++            host_eof: false,
+             tx_cnt: Wrapping(0),
+             last_tx_cnt_sent: Wrapping(0),
+             push_cnt: Wrapping(0),
+@@ -155,6 +159,7 @@
+             peer_fwd_cnt: Wrapping(0),
+             push_cnt: Wrapping(0),
+             path: Default::default(),
++            host_eof: false,
+         }
+     }
+ 
+@@ -233,7 +238,7 @@
+                         debug!("recv rx_cnt={}", self.rx_cnt);
+                         RecvPkt::Read(cnt)
+                     } else {
+-                        RecvPkt::Close
++                        RecvPkt::Eof
+                     }
+                 }
+                 Err(e) => {
+@@ -272,6 +277,10 @@
+                         self.status = ProxyStatus::Closed;
+                         0
+                     }
++                    RecvPkt::Eof => {
++                        self.host_eof = true;
++                        0
++                    }
+                     RecvPkt::Error => 0,
+                 },
+                 Err(e) => {
+@@ -429,6 +438,16 @@
+                     sent as i32
+                 }
+                 Err(err) => {
++                    if matches!(err, Errno::EPIPE | Errno::ECONNRESET) && self.status != ProxyStatus::Closed {
++                        // The host end is gone: reset the guest's connection instead of
++                        // dropping its data until it runs out of credit.
++                        debug!("sendmsg: host end closed, sending reset: id={}", self.id);
++                        self.push_reset();
++                        self.status = ProxyStatus::Closed;
++                        update.signal_queue = true;
++                        update.polling = Some((self.id, self.fd.as_raw_fd(), EventSet::empty()));
++                        update.remove_proxy = ProxyRemoval::Deferred;
++                    }
+                     #[cfg(target_os = "macos")]
+                     let errno = -linux_errno_raw(err as i32);
+ 
+@@ -623,6 +642,22 @@
+                         fwd_cnt: self.tx_cnt.0,
+                     };
+                     update.push_credit_req = Some(rx);
++                }
++
++                if self.host_eof && self.status == ProxyStatus::Connected {
++                    // Half-close: tell the guest the host is done sending, stop polling
++                    // the host socket for input, and keep forwarding the guest's data.
++                    debug!("process_event: host EOF, sending shutdown(SEND): id={}", self.id);
++                    let rx = MuxerRx::Shutdown {
++                        local_port: self.local_port,
++                        peer_port: self.peer_port,
++                        flags: uapi::VSOCK_FLAGS_SHUTDOWN_SEND,
++                        fwd_cnt: self.tx_cnt.0,
++                    };
++                    push_packet(self.cid, rx, &self.rxq, &self.queue, &self.mem);
++                    update.signal_queue = true;
++                    update.polling = Some((self.id(), self.fd.as_raw_fd(), EventSet::empty()));
++                    return update;
+                 }
+ 
+                 if self.status == ProxyStatus::Closed {

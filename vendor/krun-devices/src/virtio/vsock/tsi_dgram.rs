@@ -205,7 +205,7 @@ impl TsiDgramProxy {
                         pkt.set_len(cnt as u32);
                         pkt.hdr().len() + cnt
                     }
-                    RecvPkt::Close => {
+                    RecvPkt::Close | RecvPkt::Eof => {
                         self.status = ProxyStatus::Closed;
                         0
                     }

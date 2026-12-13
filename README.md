@@ -49,6 +49,7 @@ the `krun-lite` notes this project grew out of.
 | `lwm shell [NAME]` | interactive root shell in the guest |
 | `lwm shell [NAME] -- CMD` | run a command (stdin and exit status pass through) |
 | `lwm env [NAME]` | `export DOCKER_HOST=...` |
+| `lwm ports [NAME]` | published ports, and ports that couldn't be published |
 | `lwm logs [NAME]` | lwm, libkrun and guest console logs |
 | `lwm rm [NAME]` | delete a machine and its data |
 
@@ -62,6 +63,20 @@ lwm follows the engine's container events and publishes every bound port
 through gvproxy, TCP and UDP. `-p 8080:80` listens on all host addresses, as
 with Docker; `-p 127.0.0.1:8080:80` listens on host loopback only. Ports bound
 only to `::1` aren't forwarded.
+
+A port that's already taken on the Mac can't be published. Port 5000, for
+example, belongs to AirPlay Receiver. The container still starts, so check
+with `lwm ports`, which lists published ports and the ones that failed.
+
+## Tested with
+
+- `docker run --rm -it -p 8080:80 ...`: tty, exit status, cleanup and the port
+  all work
+- docker compose: builds, service DNS, named volumes, bind mounts from `/Users`
+  and `/private/tmp`, published ports
+- kind: `kind create cluster` (Ready in about 30 s), host `kubectl`,
+  `extraPortMappings`, `kubectl exec`/`logs`/`port-forward`, `kind load docker-image`
+- `--engine podman`: the Docker-compatible API and published ports
 
 ## Install
 
@@ -99,20 +114,21 @@ in `lwm.json`.
 
 ## libkrun
 
-lwm uses libkrun 1.19.8 from crates.io. Two fixes in its device crate are
+lwm uses libkrun 1.19.8 from crates.io. Three fixes to its device crate are
 vendored in [`vendor/krun-devices`](vendor/krun-devices/LWM-PATCHES.md):
 
 1. DAX for read-only virtio-fs mappings on macOS.
 2. `MADV_FREE_REUSABLE` for free page reports smaller than 2 MiB.
+3. vsock half-close. Without it, `docker run`, `docker exec`, compose and kind
+   lose container output when the docker CLI half-closes its connection.
 
-Two libkrun vsock behaviours shape the design and are worth fixing upstream:
+Two more libkrun vsock behaviours shape the design and are worth fixing upstream:
 
 - Connecting to a vsock port before the guest listens on it can wedge the vsock
   muxer, so lwm connects only after the guest reports it is up.
 - The muxer writes to host sockets with blocking `send()` on one shared thread,
-  so a host client that stops reading stalls every vsock connection. A
-  host-side half-close also becomes a full close. lwm's own clients always
-  drain their sockets and send stdin in-band.
+  so a host client that stops reading stalls every vsock connection. lwm's own
+  clients always drain their sockets.
 
 ## License
 

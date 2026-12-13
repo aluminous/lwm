@@ -11,6 +11,8 @@ use utils::epoll::EventSet;
 #[derive(Debug)]
 pub enum RecvPkt {
     Close,
+    /// The peer shut down its write side: no more data, but the connection stays open.
+    Eof,
     Error,
     Read(usize),
     WaitForCredit,

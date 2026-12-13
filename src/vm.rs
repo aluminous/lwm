@@ -180,7 +180,7 @@ pub fn run(m: &Machine) -> Result<()> {
     let img = Image::open(&cfg.image_id)?;
     m.check_socket_paths()?;
     std::fs::create_dir_all(m.run_dir())?;
-    for s in ["exec.sock", "shell.sock", "docker.sock"] {
+    for s in ["exec.sock", "shell.sock", "docker.sock", "ports.json"] {
         let _ = std::fs::remove_file(m.sock(s));
     }
     std::fs::create_dir_all(m.guest_config_dir())?;
@@ -274,7 +274,7 @@ pub fn run(m: &Machine) -> Result<()> {
     }
     if std::env::var_os("LWM_NO_FORWARD").is_none() {
         std::thread::spawn({
-            let f = Forwarder::new(m.docker_sock(), m.sock("gvproxy-api.sock"), m.sock("exec.sock"));
+            let f = Forwarder::new(m.docker_sock(), m.sock("gvproxy-api.sock"), m.sock("exec.sock"), m.sock("ports.json"));
             let mm = Machine::new(&m.name).unwrap();
             move || {
                 while !mm.guest_up() {

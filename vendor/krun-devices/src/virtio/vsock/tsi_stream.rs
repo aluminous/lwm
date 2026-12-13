@@ -351,7 +351,7 @@ impl TsiStreamProxy {
                         pkt.set_len(cnt as u32);
                         pkt.hdr().len() + cnt
                     }
-                    Ok(RecvPkt::Close) => {
+                    Ok(RecvPkt::Close) | Ok(RecvPkt::Eof) => {
                         self.host_read_closed = true;
                         self.init_data_pkt(&mut pkt);
                         pkt.set_op(uapi::VSOCK_OP_SHUTDOWN)

@@ -76,12 +76,35 @@ pub struct Forwarder {
     engine: PathBuf,
     gvapi: PathBuf,
     exec: PathBuf,
+    status: PathBuf,
     current: BTreeSet<Fwd>,
+    failed: std::collections::BTreeMap<Fwd, String>,
 }
 
 impl Forwarder {
-    pub fn new(engine: PathBuf, gvapi: PathBuf, exec: PathBuf) -> Self {
-        Forwarder { engine, gvapi, exec, current: BTreeSet::new() }
+    /// `status` is a JSON file that `lwm ports` reads: what is published, and what
+    /// couldn't be (typically because the port is taken on the host).
+    pub fn new(engine: PathBuf, gvapi: PathBuf, exec: PathBuf, status: PathBuf) -> Self {
+        Forwarder { engine, gvapi, exec, status, current: BTreeSet::new(), failed: Default::default() }
+    }
+
+    fn write_status(&self) {
+        let entry = |f: &Fwd| serde_json::json!({"proto": f.proto, "host": f.local, "port": f.port});
+        let published: Vec<_> = self.current.iter().map(entry).collect();
+        let failed: Vec<_> = self
+            .failed
+            .iter()
+            .map(|(f, e)| {
+                let mut v = entry(f);
+                v["error"] = e.clone().into();
+                v
+            })
+            .collect();
+        let doc = serde_json::json!({"published": published, "failed": failed});
+        let tmp = self.status.with_extension("tmp");
+        if std::fs::write(&tmp, doc.to_string()).is_ok() {
+            let _ = std::fs::rename(&tmp, &self.status);
+        }
     }
 
     fn loopback_rule(&self, f: &Fwd, add: bool) {
@@ -111,6 +134,7 @@ impl Forwarder {
             Err(e) => return warn!("ports: {e:#}"),
         };
         log::debug!("ports: want {want:?}, have {:?}", self.current);
+        self.failed.retain(|f, _| want.contains(f));
         for f in self.current.difference(&want).cloned().collect::<Vec<_>>() {
             let body = serde_json::json!({"local": f.local, "protocol": f.proto}).to_string();
             match gv(&self.gvapi, "unexpose", body) {
@@ -131,12 +155,22 @@ impl Forwarder {
             match gv(&self.gvapi, "expose", body) {
                 Ok(()) => {
                     info!("ports: published {} {} -> {remote}", f.proto, f.local);
+                    self.failed.remove(&f);
                     self.current.insert(f);
                 }
                 // e.g. the port is already in use on the host; retried on the next event
-                Err(e) => warn!("ports: {} {}: {e:#}", f.proto, f.local),
+                Err(e) => {
+                    warn!("ports: {} {}: {e:#}", f.proto, f.local);
+                    if f.loopback {
+                        self.loopback_rule(&f, false);
+                    }
+                    let msg = format!("{e:#}");
+                    let msg = msg.rsplit(": ").take(2).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(": ");
+                    self.failed.insert(f, msg);
+                }
             }
         }
+        self.write_status();
     }
 
     /// Runs forever: reconcile on every container event, reconnecting when the engine restarts.
