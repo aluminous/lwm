@@ -23,6 +23,10 @@ pub struct Config {
     pub dax_mib: u64,
     #[serde(default)]
     pub memory: MemoryConfig,
+    /// Publish ports bound to all addresses in the guest (`-p 8080:80`) on all of the
+    /// Mac's addresses too. Off by default: they're published on 127.0.0.1 only.
+    #[serde(default)]
+    pub expose_all: bool,
     /// Path to gvproxy; found automatically when unset.
     #[serde(default)]
     pub gvproxy: Option<String>,
@@ -92,6 +96,7 @@ impl Config {
             mounts: default_mounts(),
             dax_mib: default_dax(),
             memory: MemoryConfig::default(),
+            expose_all: false,
             gvproxy: None,
             log_level: default_log_level(),
         }

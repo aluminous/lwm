@@ -60,9 +60,12 @@ knobs. They apply on the next start.
 ## Ports
 
 lwm follows the engine's container events and publishes every bound port
-through gvproxy, TCP and UDP. `-p 8080:80` listens on all host addresses, as
-with Docker; `-p 127.0.0.1:8080:80` listens on host loopback only. Ports bound
-only to `::1` aren't forwarded.
+through gvproxy, TCP and UDP. `-p 8080:80` is reachable at `localhost:8080`.
+By default lwm listens only on the Mac's 127.0.0.1, so containers aren't
+exposed to your network. Set `expose_all = true` in `config.toml` to listen on
+all addresses, as Docker does. An explicit `-p 127.0.0.1:8080:80` always stays
+on loopback. Ports bound only to `::1` aren't forwarded, and neither are
+`--network host` containers or processes listening directly in the VM.
 
 A port that's already taken on the Mac can't be published. Port 5000, for
 example, belongs to AirPlay Receiver. The container still starts, so check

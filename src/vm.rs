@@ -291,7 +291,7 @@ pub fn run(m: &Machine) -> Result<()> {
     }
     if std::env::var_os("LWM_NO_FORWARD").is_none() {
         std::thread::spawn({
-            let f = Forwarder::new(m.docker_sock(), m.sock("gvproxy-api.sock"), m.sock("exec.sock"), m.sock("ports.json"));
+            let f = Forwarder::new(m.docker_sock(), m.sock("gvproxy-api.sock"), m.sock("exec.sock"), m.sock("ports.json"), cfg.expose_all);
             let mm = Machine::new(&m.name).unwrap();
             move || {
                 while !mm.guest_up() {

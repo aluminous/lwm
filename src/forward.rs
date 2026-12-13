@@ -36,7 +36,7 @@ struct Container {
     ports: Option<Vec<Port>>,
 }
 
-fn wanted(engine: &Path) -> anyhow::Result<BTreeSet<Fwd>> {
+fn wanted(engine: &Path, expose_all: bool) -> anyhow::Result<BTreeSet<Fwd>> {
     let (code, body) = http::request(engine, "GET", "/containers/json", None, Duration::from_secs(10))?;
     if code != 200 {
         anyhow::bail!("listing containers: HTTP {code}");
@@ -47,9 +47,11 @@ fn wanted(engine: &Path) -> anyhow::Result<BTreeSet<Fwd>> {
         if p.public == 0 {
             continue;
         }
-        // Like Docker: an unspecified address publishes on every host address.
+        // An unspecified address publishes on the Mac's loopback, or on every
+        // address with expose_all (Docker's own behaviour).
         let local = match p.ip.as_str() {
-            "" | "0.0.0.0" | "::" => format!(":{}", p.public),
+            "" | "0.0.0.0" | "::" if expose_all => format!(":{}", p.public),
+            "" | "0.0.0.0" | "::" => format!("127.0.0.1:{}", p.public),
             ip if ip.contains(':') => format!("[{ip}]:{}", p.public),
             ip => format!("{ip}:{}", p.public),
         };
@@ -77,6 +79,7 @@ pub struct Forwarder {
     gvapi: PathBuf,
     exec: PathBuf,
     status: PathBuf,
+    expose_all: bool,
     current: BTreeSet<Fwd>,
     failed: std::collections::BTreeMap<Fwd, String>,
 }
@@ -84,8 +87,8 @@ pub struct Forwarder {
 impl Forwarder {
     /// `status` is a JSON file that `lwm ports` reads: what is published, and what
     /// couldn't be (typically because the port is taken on the host).
-    pub fn new(engine: PathBuf, gvapi: PathBuf, exec: PathBuf, status: PathBuf) -> Self {
-        Forwarder { engine, gvapi, exec, status, current: BTreeSet::new(), failed: Default::default() }
+    pub fn new(engine: PathBuf, gvapi: PathBuf, exec: PathBuf, status: PathBuf, expose_all: bool) -> Self {
+        Forwarder { engine, gvapi, exec, status, expose_all, current: BTreeSet::new(), failed: Default::default() }
     }
 
     fn write_status(&self) {
@@ -129,7 +132,7 @@ impl Forwarder {
     }
 
     fn reconcile(&mut self) {
-        let want = match wanted(&self.engine) {
+        let want = match wanted(&self.engine, self.expose_all) {
             Ok(w) => w,
             Err(e) => return warn!("ports: {e:#}"),
         };
