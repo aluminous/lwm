@@ -11,7 +11,6 @@ use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const NET_FEATURE_CSUM: u32 = 1 << 0;
@@ -35,12 +34,31 @@ pub const PORT_EXEC: u32 = 1024;
 pub const PORT_SHELL: u32 = 1025;
 pub const PORT_ENGINE: u32 = 2375;
 
-static GVPROXY_PID: AtomicI32 = AtomicI32::new(0);
-
-extern "C" fn kill_gvproxy() {
-    let pid = GVPROXY_PID.load(Ordering::SeqCst);
-    if pid > 0 {
-        unsafe { libc::kill(pid, libc::SIGTERM) };
+/// gvproxy must not outlive the VM, and libkrun leaves the process without running
+/// atexit handlers. A forked watchdog holds the read end of a pipe whose write end only
+/// this process has; when this process is gone (however it ended), the read returns
+/// and the watchdog stops gvproxy. Call before any threads are started.
+fn watch_gvproxy(gvproxy: i32) -> Result<()> {
+    let mut fds = [0i32; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        bail!("pipe: {}", std::io::Error::last_os_error());
+    }
+    match unsafe { libc::fork() } {
+        -1 => bail!("fork: {}", std::io::Error::last_os_error()),
+        0 => unsafe {
+            // child: only async-signal-safe calls from here on
+            libc::close(fds[1]);
+            libc::signal(libc::SIGINT, libc::SIG_IGN);
+            libc::signal(libc::SIGTERM, libc::SIG_IGN);
+            let mut b = 0u8;
+            while libc::read(fds[0], &mut b as *mut u8 as *mut libc::c_void, 1) < 0 {}
+            libc::kill(gvproxy, libc::SIGTERM);
+            libc::_exit(0);
+        },
+        _ => {
+            unsafe { libc::close(fds[0]) };
+            Ok(()) // the write end stays open until this process exits
+        }
     }
 }
 
@@ -115,8 +133,7 @@ fn start_gvproxy(m: &Machine, cfg: &Config) -> Result<()> {
         .stderr(std::fs::File::create(m.dir.join("gvproxy.log"))?)
         .spawn()
         .with_context(|| format!("starting {}", gv.display()))?;
-    GVPROXY_PID.store(child.id() as i32, Ordering::SeqCst);
-    unsafe { libc::atexit(kill_gvproxy) };
+    watch_gvproxy(child.id() as i32)?;
     if !wait_for(&net, Duration::from_secs(10)) || !wait_for(&api, Duration::from_secs(10)) {
         bail!("gvproxy did not start; see {}", m.dir.join("gvproxy.log").display());
     }
