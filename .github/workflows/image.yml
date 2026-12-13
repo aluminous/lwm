@@ -1,0 +1,45 @@
+# Builds the guest image (image/build.sh) and pushes it to ghcr.io as an OCI artifact.
+name: image
+on:
+  push:
+    branches: [main]
+    paths: [image/**, .github/workflows/image.yml]
+    tags: ["image-v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          mkdir -p out
+          version="${GITHUB_REF_NAME#image-v}-$(git rev-parse --short HEAD)"
+          docker run --rm --privileged -e LWM_IMAGE_VERSION="$version" \
+            -v "$PWD/image:/src:ro" -v "$PWD/out:/out" \
+            registry.fedoraproject.org/fedora:45 bash /src/build.sh
+          ls -la out
+      - uses: oras-project/setup-oras@v1
+      - name: Push
+        run: |
+          owner=$(echo "${{ github.repository_owner }}" | tr A-Z a-z)
+          repo=ghcr.io/$owner/lwm-image
+          echo "${{ secrets.GITHUB_TOKEN }}" | oras login ghcr.io -u "${{ github.actor }}" --password-stdin
+          tags="sha-$(git rev-parse --short HEAD)"
+          if [[ "$GITHUB_REF" == refs/tags/image-v* ]]; then tags="$tags,${GITHUB_REF_NAME#image-}"; fi
+          if [[ "$GITHUB_REF" == refs/heads/main || "$GITHUB_REF" == refs/tags/* ]]; then tags="$tags,latest"; fi
+          cd out
+          sudo chown -R "$(id -u)" .
+          oras push "$repo:$tags" \
+            --artifact-type application/vnd.lwm.image.v1 \
+            --annotation "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
+            --annotation "org.opencontainers.image.description=lwm guest image (Fedora 45, Docker, Podman)" \
+            kernel.gz:application/vnd.lwm.kernel.gzip \
+            initrd.img:application/vnd.lwm.initrd \
+            root.erofs:application/vnd.lwm.rootfs.erofs \
+            lwm.json:application/vnd.lwm.meta+json

@@ -1,0 +1,70 @@
+#!/bin/bash
+# Build the lwm guest image. Runs as root in a fedora:45 container:
+#   podman run --rm --privileged -v $PWD/image:/src:ro -v $PWD/out:/out [-v cache:/work] \
+#     registry.fedoraproject.org/fedora:45 bash /src/build.sh
+# Output in /out: kernel.gz (arm64 Image, gzip), initrd.img, root.erofs, lwm.json
+set -euxo pipefail
+SRC=${SRC:-/src}; OUT=${OUT:-/out}; W=${WORK:-/work}; R=$W/root; I=$W/initrd
+VERSION=${LWM_IMAGE_VERSION:-dev}
+mkdir -p $OUT $W
+[ -n "${CLEAN:-}" ] && rm -rf $R
+if [ -n "${FEDORA_MIRROR:-}" ]; then   # e.g. https://dl.fedoraproject.org/pub/fedora/linux
+  for r in fedora fedora-updates; do
+    sed -e 's/^metalink=/#metalink=/' -e 's/^#baseurl=/baseurl=/' -e "s|http://download.example/pub/fedora/linux|$FEDORA_MIRROR|" \
+      /usr/share/dnf5/repos.d/$r.repo > /etc/yum.repos.d/$r.repo
+  done
+  printf '[fedora-cisco-openh264]\nenabled=0\n' > /etc/yum.repos.d/fedora-cisco-openh264.repo
+fi
+dnf -y -q install --setopt=install_weak_deps=False busybox cpio gzip zstd kmod erofs-utils e2fsprogs file
+
+# root filesystem
+[ -x $R/usr/bin/dockerd ] || dnf -y --installroot=$R --releasever=45 --use-host-config --setopt=install_weak_deps=False install \
+  kernel-core kernel-modules-core kernel-modules moby-engine podman iproute iptables-nft socat procps-ng util-linux-core \
+  bash coreutils kmod findutils grep gawk e2fsprogs ca-certificates
+KV=$(ls $R/usr/lib/modules | grep -v 16k | head -1); echo "kernel $KV"
+(cd $SRC/rootfs && find . -type f) | while read -r f; do install -D -m755 "$SRC/rootfs/$f" "$R/$f"; done
+mkdir -p $R/data $R/lower $R/Users $R/Volumes $R/private
+depmod -b $R $KV
+
+# kernel: Fedora's vmlinuz is an EFI zboot image; libkrun wants the arm64 Image inside it
+VMLINUZ=$R/usr/lib/modules/$KV/vmlinuz
+if [ "$(dd if=$VMLINUZ bs=1 skip=4 count=4 status=none)" = zimg ]; then
+  off=$(od -An -tu4 -j8 -N4 $VMLINUZ | tr -d ' '); size=$(od -An -tu4 -j12 -N4 $VMLINUZ | tr -d ' ')
+  comp=$(dd if=$VMLINUZ bs=1 skip=24 count=8 status=none | tr -d '\0')
+  dd if=$VMLINUZ bs=4M iflag=skip_bytes,count_bytes skip=$off count=$size status=none > $W/payload
+  case $comp in gzip) gzip -dc $W/payload;; zstd) zstd -qdc $W/payload;; xz|lzma) xz -dc $W/payload;; *) echo "zboot: $comp?"; exit 1;; esac > $W/Image
+else
+  cp $VMLINUZ $W/Image
+fi
+file $W/Image | grep -q 'ARM64' || file $W/Image | grep -qi 'arm64\|aarch64'
+gzip -9 -n -c $W/Image > $OUT/kernel.gz
+
+# initramfs: static busybox, the block/erofs/overlay modules, and mke2fs for the first boot
+rm -rf $I; mkdir -p $I/bin $I/sbin $I/mods $I/etc
+cp $(command -v busybox) $I/bin/busybox
+: > $I/mods.order
+for spec in $(modprobe -a -d $R -S $KV --show-depends virtio_mmio virtio_blk erofs overlay ext4 2>/dev/null | awk '/^insmod/{print $2}' | awk '!s[$0]++'); do
+  b=$(basename $spec); b=${b%.xz}; b=${b%.zst}
+  case $spec in *.xz) xz -dc $spec;; *.zst) zstd -qdc $spec;; *) cat $spec;; esac > $I/mods/$b
+  echo $b >> $I/mods.order
+done
+cat $I/mods.order
+cp $R/usr/sbin/mke2fs $I/sbin/; cp $R/etc/mke2fs.conf $I/etc/ 2>/dev/null || true
+for lib in $(chroot $R ldd /usr/sbin/mke2fs | grep -o '/[^ ]*'); do mkdir -p $I$(dirname $lib); cp -L $R$lib $I$lib; done
+install -m755 $SRC/initrd-init $I/init
+(cd $I && find . | cpio -o -H newc --quiet | gzip -9) > $OUT/initrd.img
+
+# trim a copy (the cached root stays intact for the next build), then pack it read-only
+S=$W/stage; rm -rf $S; cp -a $R $S
+rm -rf $S/var/cache/* $S/var/lib/dnf $S/var/log/* $S/usr/share/doc $S/usr/share/man $S/usr/share/info \
+  $S/usr/lib/modules/$KV/vmlinuz $S/boot/* $S/usr/lib/firmware
+find $S/usr/share/locale -mindepth 1 -maxdepth 1 ! -name 'en*' -exec rm -rf {} + 2>/dev/null || true
+rm -f $OUT/root.erofs
+mkfs.erofs -zlz4hc,12 -T0 --all-root -Eztailpacking $OUT/root.erofs $S > /dev/null
+rm -rf $S
+
+cat > $OUT/lwm.json <<J
+{"version": "$VERSION", "kernel": "$KV", "kernel_format": "image-gz",
+ "cmdline": "console=hvc0 loglevel=4 quiet"}
+J
+ls -la $OUT

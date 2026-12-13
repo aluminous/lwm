@@ -1,0 +1,6 @@
+#!/bin/bash
+# Stop the engine, flush the data disk, power off.
+pkill -TERM -x dockerd; pkill -TERM -f 'podman system service'
+for i in $(seq 40); do pgrep -x dockerd >/dev/null || pgrep -f 'podman system service' >/dev/null || break; sleep 0.25; done
+sync; mount -o remount,ro /data 2>/dev/null; sync
+echo o > /proc/sysrq-trigger

@@ -1,0 +1,326 @@
+mod config;
+mod forward;
+mod guest;
+mod http;
+mod image;
+mod sign;
+mod vm;
+
+use anyhow::{bail, Context, Result};
+use clap::{Parser, Subcommand};
+use config::{Config, Machine};
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// Default image; CI publishes it from image/ (see .github/workflows/image.yml).
+pub const DEFAULT_IMAGE: &str = match option_env!("LWM_DEFAULT_IMAGE") {
+    Some(i) => i,
+    None => "ghcr.io/aluminous/lwm-image:latest",
+};
+
+#[derive(Parser)]
+#[command(name = "lwm", version, about = "A lightweight Docker/Podman machine for macOS, on libkrun")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Create a machine (pulls the image if needed)
+    Init {
+        #[arg(default_value = "default")]
+        name: String,
+        #[arg(long, default_value_t = 4)]
+        cpus: u8,
+        /// Memory in MiB. Guest RAM that isn't in use is given back to macOS.
+        #[arg(long, default_value_t = 8192)]
+        memory: u32,
+        /// Data disk size in GiB (sparse: only used blocks take space)
+        #[arg(long, default_value_t = 100)]
+        disk: u64,
+        /// Container engine in the guest: docker or podman
+        #[arg(long, default_value = "docker")]
+        engine: String,
+        /// Image reference to pull
+        #[arg(long, default_value = DEFAULT_IMAGE)]
+        image: String,
+        /// Use a local image build (the output directory of image/build.sh) instead of pulling
+        #[arg(long, conflicts_with = "image")]
+        image_dir: Option<PathBuf>,
+        /// Start the machine after creating it
+        #[arg(long)]
+        now: bool,
+    },
+    /// Start a machine
+    Start {
+        #[arg(default_value = "default")]
+        name: String,
+        /// Run in the foreground (logs to the terminal; Ctrl-C stops the machine)
+        #[arg(long)]
+        foreground: bool,
+    },
+    /// Stop a machine
+    Stop {
+        #[arg(default_value = "default")]
+        name: String,
+    },
+    /// List machines
+    #[command(alias = "ls")]
+    List,
+    /// Open a shell in a machine, or run a command: lwm shell [NAME] [-- CMD...]
+    Shell {
+        #[arg(default_value = "default")]
+        name: String,
+        #[arg(last = true)]
+        cmd: Vec<String>,
+    },
+    /// Print the environment for the docker CLI: eval "$(lwm env)"
+    Env {
+        #[arg(default_value = "default")]
+        name: String,
+    },
+    /// Show the guest console and lwm logs
+    Logs {
+        #[arg(default_value = "default")]
+        name: String,
+    },
+    /// Delete a machine and its data disk
+    Rm {
+        #[arg(default_value = "default")]
+        name: String,
+        #[arg(short, long)]
+        force: bool,
+    },
+    /// Sign this binary with the hypervisor entitlement (done automatically on start)
+    Setup,
+    #[command(hide = true, name = "__run")]
+    Run { name: String },
+}
+
+fn main() {
+    let cli = Cli::parse();
+    if let Err(e) = real_main(cli) {
+        eprintln!("lwm: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+fn real_main(cli: Cli) -> Result<()> {
+    match cli.cmd {
+        Cmd::Init { name, cpus, memory, disk, engine, image, image_dir, now } => {
+            init(&name, cpus, memory, disk, &engine, &image, image_dir)?;
+            if now {
+                start(&name, false)?;
+            }
+            Ok(())
+        }
+        Cmd::Start { name, foreground } => start(&name, foreground),
+        Cmd::Stop { name } => stop(&Machine::new(&name)?),
+        Cmd::List => list(),
+        Cmd::Shell { name, cmd } => shell(&name, cmd),
+        Cmd::Env { name } => {
+            let m = Machine::new(&name)?;
+            m.config()?;
+            println!("export DOCKER_HOST=unix://{}", m.docker_sock().display());
+            Ok(())
+        }
+        Cmd::Logs { name } => {
+            let m = Machine::new(&name)?;
+            for f in [m.log_file(), m.console_log()] {
+                println!("==> {} <==", f.display());
+                print!("{}", std::fs::read_to_string(&f).unwrap_or_default());
+            }
+            Ok(())
+        }
+        Cmd::Rm { name, force } => rm(&name, force),
+        Cmd::Setup => {
+            if sign::ensure_entitled()? {
+                eprintln!("lwm: signed");
+            } else {
+                eprintln!("lwm: already signed");
+            }
+            Ok(())
+        }
+        Cmd::Run { name } => vm::run(&Machine::new(&name)?),
+    }
+}
+
+fn init(name: &str, cpus: u8, memory: u32, disk: u64, engine: &str, image: &str, image_dir: Option<PathBuf>) -> Result<()> {
+    let m = Machine::new(name)?;
+    if m.exists() {
+        bail!("machine {name:?} already exists");
+    }
+    if engine != "docker" && engine != "podman" {
+        bail!("--engine must be docker or podman");
+    }
+    if cpus == 0 || memory < 1024 {
+        bail!("need at least 1 CPU and 1024 MiB");
+    }
+    m.check_socket_paths()?;
+    let (image_ref, id) = match image_dir {
+        Some(d) => (format!("dir:{}", d.display()), image::import_dir(&d)?),
+        None => (image.to_string(), image::pull(image)?),
+    };
+    let img = image::Image::open(&id)?;
+    std::fs::create_dir_all(&m.dir)?;
+    // sparse: the guest formats it on first boot
+    std::fs::File::create(m.data_disk())?.set_len(disk << 30)?;
+    Config::new(cpus, memory, disk, engine, &image_ref, &id).save(&m.config_path())?;
+    eprintln!("created machine {name} ({cpus} CPUs, {memory} MiB, {engine}, image {})", img.meta.version);
+    eprintln!("settings: {}", m.config_path().display());
+    if which("docker") {
+        let ctx = format!("lwm-{name}");
+        let ok = Command::new("docker")
+            .args(["context", "create", &ctx, "--docker"])
+            .arg(format!("host=unix://{}", m.docker_sock().display()))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ok {
+            eprintln!("docker context {ctx} created; use it with `docker context use {ctx}`");
+        }
+    }
+    Ok(())
+}
+
+fn which(cmd: &str) -> bool {
+    std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).any(|d| d.join(cmd).is_file()))
+        .unwrap_or(false)
+}
+
+fn engine_ready(m: &Machine) -> bool {
+    http::request(&m.docker_sock(), "GET", "/_ping", None, Duration::from_secs(2)).ok().map(|r| r.0) == Some(200)
+}
+
+fn start(name: &str, foreground: bool) -> Result<()> {
+    let m = Machine::new(name)?;
+    let cfg = m.config()?;
+    if let Some(pid) = m.pid() {
+        bail!("machine {name} is already running (pid {pid})");
+    }
+    if sign::ensure_entitled()? {
+        sign::reexec();
+    }
+    vm::find_gvproxy(&cfg)?;
+    let exe = std::env::current_exe()?;
+    if foreground {
+        let err = Command::new(exe).args(["__run", name]).exec();
+        bail!("exec: {err}");
+    }
+    let log = std::fs::OpenOptions::new().append(true).create(true).open(m.log_file())?;
+    let mut cmd = Command::new(exe);
+    cmd.args(["__run", name]).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().context("starting the VM process")?;
+    eprint!("starting {name}");
+    let t = Instant::now();
+    loop {
+        std::thread::sleep(Duration::from_millis(250));
+        if let Some(st) = child.try_wait()? {
+            eprintln!();
+            bail!("the VM process exited ({st}); see `lwm logs {name}`");
+        }
+        if m.guest_up() && engine_ready(&m) {
+            break;
+        }
+        if t.elapsed() > Duration::from_secs(90) {
+            eprintln!();
+            bail!("the engine did not come up in 90 s; see `lwm logs {name}`");
+        }
+        if t.elapsed().as_millis() % 2000 < 250 {
+            eprint!(".");
+        }
+    }
+    eprintln!(" ready in {:.1} s", t.elapsed().as_secs_f32());
+    eprintln!("export DOCKER_HOST=unix://{}", m.docker_sock().display());
+    Ok(())
+}
+
+fn stop(m: &Machine) -> Result<()> {
+    let Some(pid) = m.pid() else {
+        eprintln!("{} is not running", m.name);
+        return Ok(());
+    };
+    unsafe { libc::kill(pid, libc::SIGTERM) };
+    let t = Instant::now();
+    while m.pid().is_some() {
+        if t.elapsed() > Duration::from_secs(40) {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            bail!("{} did not stop in 40 s; killed it", m.name);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let _ = std::fs::remove_file(m.pid_file());
+    eprintln!("stopped {} in {:.1} s", m.name, t.elapsed().as_secs_f32());
+    Ok(())
+}
+
+fn list() -> Result<()> {
+    println!("{:<16} {:<9} {:>4} {:>8} {:<7} DOCKER_HOST", "NAME", "STATE", "CPUS", "MEMORY", "ENGINE");
+    for n in config::list_machines() {
+        let m = Machine::new(&n)?;
+        let c = m.config()?;
+        let state = if m.pid().is_some() { "running" } else { "stopped" };
+        println!(
+            "{:<16} {:<9} {:>4} {:>6}Mi {:<7} unix://{}",
+            n,
+            state,
+            c.cpus,
+            c.memory_mib,
+            c.engine,
+            m.docker_sock().display()
+        );
+    }
+    Ok(())
+}
+
+fn shell(name: &str, cmd: Vec<String>) -> Result<()> {
+    let m = Machine::new(name)?;
+    m.config()?;
+    if m.pid().is_none() {
+        bail!("{name} is not running; start it with `lwm start {name}`");
+    }
+    if cmd.is_empty() {
+        return guest::session(&m.sock("shell.sock"));
+    }
+    let line = cmd.join(" ");
+    let mut input = Vec::new();
+    if unsafe { libc::isatty(0) } == 0 {
+        std::io::Read::read_to_end(&mut std::io::stdin(), &mut input)?;
+    }
+    let stdin = if input.is_empty() { None } else { Some(input.as_slice()) };
+    let code = guest::exec(&m.sock("exec.sock"), &line, stdin, &mut std::io::stdout())?;
+    std::process::exit(code);
+}
+
+fn rm(name: &str, force: bool) -> Result<()> {
+    let m = Machine::new(name)?;
+    m.config()?;
+    if m.pid().is_some() {
+        if !force {
+            bail!("{name} is running; stop it first or use --force");
+        }
+        stop(&m)?;
+    }
+    std::fs::remove_dir_all(&m.dir)?;
+    if which("docker") {
+        let _ = Command::new("docker")
+            .args(["context", "rm", "-f", &format!("lwm-{name}")])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    eprintln!("removed {name}");
+    Ok(())
+}

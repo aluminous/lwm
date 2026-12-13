@@ -1,0 +1,13 @@
+#!/bin/bash
+# One command per connection: line 1 is the base64 command, line 2 its base64 stdin
+# (empty for none). The host never half-closes (libkrun turns that into a full close),
+# so stdin travels in-band.
+IFS= read -r cmd
+IFS= read -r input
+cmd=$(printf %s "$cmd" | base64 -d)
+if [ -n "$input" ]; then
+  printf %s "$input" | base64 -d | bash -c "$cmd"
+else
+  bash -c "$cmd" < /dev/null
+fi
+printf '\036\036lwm-exit:%d\036\n' $?

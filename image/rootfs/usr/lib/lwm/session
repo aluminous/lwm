@@ -1,0 +1,7 @@
+#!/bin/bash
+# Interactive shell on a pty: first line is "rows cols TERM".
+IFS=' ' read -r rows cols term
+stty rows "${rows:-24}" cols "${cols:-80}" echo
+export TERM=${term:-xterm-256color} HOME=/root PATH=/usr/sbin:/usr/bin
+cd /root 2>/dev/null
+exec bash -l

@@ -1,0 +1,59 @@
+#!/bin/bash
+# PID 1: no systemd, no udev. Settings come from the host via virtio-fs (tag lwm-config).
+export PATH=/usr/sbin:/usr/bin HOME=/root
+mount -t proc proc /proc; mount -t sysfs sys /sys
+mkdir -p /dev/pts /dev/shm
+mount -t devpts devpts /dev/pts; mount -t tmpfs -o mode=1777 shm /dev/shm
+mount -t tmpfs -o mode=755 run /run; mount -t tmpfs -o mode=1777 tmp /tmp
+mount -t cgroup2 cgroup2 /sys/fs/cgroup
+echo 1 > /proc/sys/kernel/sysrq
+log() { echo "lwm: $*" > /dev/hvc0; }
+
+# coldplug: load a driver for every device, as udev would
+for a in /sys/bus/*/devices/*/modalias; do modprobe -q "$(cat $a)" 2>/dev/null; done
+for m in overlay br_netfilter veth bridge nf_tables nft_chain_nat nft_compat xt_MASQUERADE \
+         xt_addrtype xt_conntrack iptable_nat iptable_filter vmw_vsock_virtio_transport virtiofs; do
+  modprobe -q $m
+done
+
+mkdir -p /run/lwm/config
+mount -t virtiofs -o ro lwm-config /run/lwm/config 2>/dev/null
+ENGINE=docker HOSTNAME=lwm REPORT_ORDER=2 RECLAIM=1 RECLAIM_INTERVAL=30 HOST_MOUNTS=
+[ -f /run/lwm/config/guest.env ] && . /run/lwm/config/guest.env
+
+echo "$HOSTNAME" > /proc/sys/kernel/hostname; echo "$HOSTNAME" > /etc/hostname
+ip link set lo up
+dev=$(ls /sys/class/net | grep -v '^lo$' | head -1)
+ip link set "$dev" up; ip addr add 192.168.127.2/24 dev "$dev"; ip route add default via 192.168.127.1
+echo nameserver 192.168.127.1 > /etc/resolv.conf
+
+# host directories, at the same path as on the host (tag:path pairs)
+for m in $HOST_MOUNTS; do
+  mkdir -p "${m#*:}" && mount -t virtiofs "${m%%:*}" "${m#*:}" || log "mount ${m} failed"
+done
+
+# engine state goes straight on ext4 (overlay2 can't sit on the overlay root)
+for d in docker containers; do mkdir -p /data/$d /var/lib/$d; mount --bind /data/$d /var/lib/$d; done
+
+# memory: report freed pages in small blocks; proactively reclaim and compact
+[ -w /sys/module/page_reporting/parameters/page_reporting_order ] && \
+  echo "$REPORT_ORDER" > /sys/module/page_reporting/parameters/page_reporting_order
+if [ "$RECLAIM" = 1 ]; then
+  echo 100 > /proc/sys/vm/compaction_proactiveness
+  (while :; do sleep "$RECLAIM_INTERVAL"; echo 64G > /sys/fs/cgroup/memory.reclaim 2>/dev/null
+     echo 1 > /proc/sys/vm/compact_memory; done) > /dev/null 2>&1 &
+fi
+
+case "$ENGINE" in
+  podman) (while :; do podman system service --time=0 unix:///run/engine.sock > /run/engine.log 2>&1; sleep 1; done) & ;;
+  *)      (while :; do dockerd -H unix:///run/engine.sock > /run/engine.log 2>&1; sleep 1; done) & ;;
+esac
+ln -sf /run/engine.sock /run/docker.sock; ln -sfn /run /var/run 2>/dev/null
+
+# host channels over vsock: 1024 exec, 1025 interactive shell, 2375 engine API
+socat -t 86400 VSOCK-LISTEN:1024,reuseaddr,fork EXEC:/usr/lib/lwm/exec,stderr &
+socat -t 86400 VSOCK-LISTEN:1025,reuseaddr,fork EXEC:/usr/lib/lwm/session,pty,setsid,ctty,stderr,echo=0 &
+socat -t 86400 VSOCK-LISTEN:2375,reuseaddr,fork UNIX-CONNECT:/run/engine.sock &
+log "up $(date -u +%FT%TZ)"
+trap '/usr/lib/lwm/poweroff' TERM INT
+while :; do wait; sleep 1; done

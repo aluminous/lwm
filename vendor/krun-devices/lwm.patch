@@ -1,0 +1,89 @@
+diff --git a/src/devices/src/virtio/balloon/macos.rs b/src/devices/src/virtio/balloon/macos.rs
+index 262755c..788381a 100644
+--- a/src/devices/src/virtio/balloon/macos.rs
++++ b/src/devices/src/virtio/balloon/macos.rs
+@@ -67,9 +67,10 @@ impl FreePageReclaim {
+         head: u16,
+         ranges: Vec<FreeRange>,
+     ) -> bool {
++        let advice = small_release_advice();
+         self.release_with(mem, head, ranges, |range| {
+             // SAFETY: the range is guest memory, whose contents the guest has given up.
+-            unsafe { libc::madvise(range.host_addr.cast(), range.len, libc::MADV_FREE) };
++            unsafe { libc::madvise(range.host_addr.cast(), range.len, advice) };
+         })
+     }
+ 
+@@ -676,3 +677,18 @@ mod tests {
+         assert!(dev.worker.try_recv().is_err());
+     }
+ }
++
++/// How ranges that can't be replaced are given back. MADV_FREE leaves the pages in the
++/// process's footprint until the system steals them; MADV_FREE_REUSABLE (what malloc uses)
++/// takes them out of it at once and lets the system reuse them without compressing them.
++/// Set KRUN_SMALL_RELEASE=reusable to use the latter (experimental).
++fn small_release_advice() -> libc::c_int {
++    static ADVICE: std::sync::OnceLock<libc::c_int> = std::sync::OnceLock::new();
++    *ADVICE.get_or_init(|| match std::env::var("KRUN_SMALL_RELEASE").as_deref() {
++        Ok("reusable") => {
++            log::info!("balloon: small free page reports use MADV_FREE_REUSABLE");
++            libc::MADV_FREE_REUSABLE
++        }
++        _ => libc::MADV_FREE,
++    })
++}
+diff --git a/src/devices/src/virtio/fs/macos/passthrough.rs b/src/devices/src/virtio/fs/macos/passthrough.rs
+index 0588e5d..979306e 100644
+--- a/src/devices/src/virtio/fs/macos/passthrough.rs
++++ b/src/devices/src/virtio/fs/macos/passthrough.rs
+@@ -2743,35 +2743,32 @@ impl FileSystem for PassthroughFs {
+             return Err(linux_error(io::Error::from_raw_os_error(libc::ENOSYS)));
+         }
+ 
+-        let open_flags = if (flags & fuse::SetupmappingFlags::WRITE.bits()) != 0 {
+-            libc::O_RDWR
+-        } else {
+-            libc::O_RDONLY
+-        };
+-
+-        let prot_flags = if (flags & fuse::SetupmappingFlags::WRITE.bits()) != 0 {
+-            libc::PROT_READ | libc::PROT_WRITE
+-        } else {
+-            libc::PROT_READ
+-        };
+-
+         if (moffset + len) > shm_size {
+             return Err(linux_error(io::Error::from_raw_os_error(libc::EINVAL)));
+         }
+ 
+         let guest_addr = guest_shm_base + moffset;
+ 
+-        debug!("setupmapping: ino {inode:?} guest_addr={guest_addr:x} len={len}");
+-
+-        let file = self.open_inode(inode, open_flags)?;
++        debug!("setupmapping: ino {inode:?} guest_addr={guest_addr:x} len={len} flags={flags:#x}");
++
++        // The worker maps every DAX window into the guest read/write/exec, and HVF refuses
++        // that for a PROT_READ mapping (HV_ERROR), which is what a read-only window used to
++        // get. So map the file writable, MAP_SHARED, whatever the guest asked for; a file the
++        // host can't write gets a private (copy-on-write) mapping instead, which HVF accepts
++        // but which doesn't see later changes to the file.
++        let _ = flags;
++        let (file, map_flags) = match self.open_inode(inode, libc::O_RDWR) {
++            Ok(file) => (file, libc::MAP_SHARED),
++            Err(_) => (self.open_inode(inode, libc::O_RDONLY)?, libc::MAP_PRIVATE),
++        };
+         let fd = file.as_raw_fd();
+ 
+         let host_addr = unsafe {
+             libc::mmap(
+                 null_mut(),
+                 len as usize,
+-                prot_flags,
+-                libc::MAP_SHARED,
++                libc::PROT_READ | libc::PROT_WRITE,
++                map_flags,
+                 fd,
+                 foffset as libc::off_t,
+             )

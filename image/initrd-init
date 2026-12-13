@@ -1,0 +1,27 @@
+#!/bin/busybox sh
+# lwm initramfs: mount the read-only erofs root (vda) under an overlay whose
+# upper layer lives on the data disk (vdb), formatting vdb on first boot.
+B=/bin/busybox
+$B mkdir -p /proc /sys /dev /lower /data /newroot
+$B mount -t proc proc /proc
+$B mount -t sysfs sys /sys
+$B mount -t devtmpfs dev /dev
+for m in $($B cat /mods.order); do $B insmod /mods/$m 2>/dev/null; done
+die() { echo "lwm-initrd: $*" > /dev/hvc0; $B sleep 5; echo o > /proc/sysrq-trigger; }
+i=0; while [ ! -b /dev/vda ] || [ ! -b /dev/vdb ]; do
+  i=$((i+1)); [ $i -gt 100 ] && die "disks did not appear"; $B sleep 0.1
+done
+$B mount -t erofs -o ro /dev/vda /lower || die "cannot mount root"
+if ! $B blkid /dev/vdb | $B grep -q 'TYPE="ext4"'; then
+  echo "lwm-initrd: formatting data disk" > /dev/hvc0
+  /sbin/mke2fs -q -t ext4 -L lwm-data -E lazy_itable_init=1,lazy_journal_init=1 /dev/vdb || die "mke2fs failed"
+fi
+$B mount -t ext4 -o noatime /dev/vdb /data || die "cannot mount data disk"
+$B mkdir -p /data/root/upper /data/root/work
+$B mount -t overlay overlay -o lowerdir=/lower,upperdir=/data/root/upper,workdir=/data/root/work /newroot || die "overlay failed"
+$B mount --move /data /newroot/data
+$B mount --move /lower /newroot/lower
+$B umount /proc /sys
+$B mount --move /dev /newroot/dev
+# switch_root empties the initramfs, so none of it stays in guest RAM
+exec $B switch_root /newroot /sbin/lwm-init
