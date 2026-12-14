@@ -99,8 +99,7 @@ registry with both engines:
   `/etc/docker/certs.d/` in the VM. Docker 29 uses the containerd image store,
   so this works beyond Docker Hub. `daemon.json`'s `registry-mirrors` only
   covers Docker Hub.
-- **Podman** gets `/etc/containers/registries.conf.d/50-lwm.conf`. This path
-  isn't verified end to end yet.
+- **Podman** gets `/etc/containers/registries.conf.d/50-lwm.conf`.
 
 The CA certificates go into the VM's system trust store. Images you build and
 containers you run keep their own trust stores. That includes kind's nodes,
