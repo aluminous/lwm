@@ -5,6 +5,7 @@ mod http;
 mod image;
 mod registries;
 mod sign;
+mod upgrade;
 mod vm;
 
 use anyhow::{bail, Context, Result};
@@ -12,7 +13,7 @@ use clap::{Parser, Subcommand};
 use config::{Config, Machine};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// Default image; CI publishes it from image/ (see .github/workflows/image.yml).
@@ -62,6 +63,11 @@ enum Cmd {
         /// Run in the foreground (logs to the terminal; Ctrl-C stops the machine)
         #[arg(long)]
         foreground: bool,
+    },
+    /// Switch a machine to the newest image now (restarts it if it's running)
+    Upgrade {
+        #[arg(default_value = "default")]
+        name: String,
     },
     /// Stop a machine
     Stop {
@@ -127,6 +133,7 @@ fn real_main(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Start { name, foreground } => start(&name, foreground),
+        Cmd::Upgrade { name } => upgrade(&name),
         Cmd::Stop { name } => stop(&Machine::new(&name)?),
         Cmd::List => list(),
         Cmd::Shell { name, interactive, cmd } => shell(&name, interactive, cmd),
@@ -208,6 +215,51 @@ fn engine_ready(m: &Machine) -> bool {
     http::request(&m.docker_sock(), "GET", "/_ping", None, Duration::from_secs(2)).ok().map(|r| r.0) == Some(200)
 }
 
+/// Switch to `id` and start; go back to the current image if it doesn't come up.
+fn start_with(m: &Machine, cfg: &Config, id: &str) -> Result<()> {
+    let (old, new) = (upgrade::version(&cfg.image_id), upgrade::version(id));
+    eprintln!("upgrading {} from image {old} to {new}", m.name);
+    upgrade::set_image(m, id)?;
+    upgrade::clear_pending(m);
+    let Err(e) = boot(m, true) else {
+        upgrade::prune(&cfg.image_id);
+        return Ok(());
+    };
+    eprintln!("lwm: image {new} did not start: {e:#}");
+    eprintln!("lwm: going back to image {old}");
+    upgrade::mark_bad(m, id);
+    upgrade::set_image(m, &cfg.image_id)?;
+    upgrade::prune(id);
+    boot(m, false)
+}
+
+fn upgrade(name: &str) -> Result<()> {
+    let m = Machine::new(name)?;
+    let cfg = m.config()?;
+    let id = upgrade::fetch(&cfg)?;
+    if id == cfg.image_id {
+        eprintln!("{name} already has the newest image ({})", upgrade::version(&id));
+        return Ok(());
+    }
+    if sign::ensure_entitled()? {
+        sign::reexec();
+    }
+    vm::find_gvproxy(&cfg)?;
+    let running = m.pid().is_some();
+    if running {
+        stop(&m)?;
+    }
+    start_with(&m, &cfg, &id)?;
+    // started even if it was stopped, to be sure the new image works
+    if !running {
+        stop(&m)?;
+    }
+    if m.config()?.image_id != id {
+        bail!("{name} still uses image {}", upgrade::version(&cfg.image_id));
+    }
+    Ok(())
+}
+
 fn start(name: &str, foreground: bool) -> Result<()> {
     let m = Machine::new(name)?;
     let cfg = m.config()?;
@@ -218,21 +270,54 @@ fn start(name: &str, foreground: bool) -> Result<()> {
         sign::reexec();
     }
     vm::find_gvproxy(&cfg)?;
-    let exe = std::env::current_exe()?;
     if foreground {
+        let exe = std::env::current_exe()?;
         let err = Command::new(exe).args(["__run", name]).exec();
         bail!("exec: {err}");
     }
+    match upgrade::pending(&m, &cfg) {
+        Some(id) => start_with(&m, &cfg, &id),
+        None => boot(&m, false),
+    }
+}
+
+/// Start the VM process and wait for the engine. With `cleanup`, a VM that doesn't
+/// come up is stopped again instead of being left for inspection.
+fn boot(m: &Machine, cleanup: bool) -> Result<()> {
+    let mut child = spawn_vm(m)?;
+    let r = wait_ready(m, &mut child);
+    if r.is_err() && cleanup {
+        unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+        let t = Instant::now();
+        while child.try_wait()?.is_none() {
+            if t.elapsed() > Duration::from_secs(35) {
+                child.kill()?;
+                child.wait()?;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = std::fs::remove_file(m.pid_file());
+    }
+    r
+}
+
+fn spawn_vm(m: &Machine) -> Result<Child> {
+    let exe = std::env::current_exe()?;
     let log = std::fs::OpenOptions::new().append(true).create(true).open(m.log_file())?;
     let mut cmd = Command::new(exe);
-    cmd.args(["__run", name]).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
+    cmd.args(["__run", &m.name]).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
     unsafe {
         cmd.pre_exec(|| {
             libc::setsid();
             Ok(())
         });
     }
-    let mut child = cmd.spawn().context("starting the VM process")?;
+    cmd.spawn().context("starting the VM process")
+}
+
+fn wait_ready(m: &Machine, child: &mut Child) -> Result<()> {
+    let name = &m.name;
     eprint!("starting {name}");
     let t = Instant::now();
     loop {
@@ -241,7 +326,7 @@ fn start(name: &str, foreground: bool) -> Result<()> {
             eprintln!();
             bail!("the VM process exited ({st}); see `lwm logs {name}`");
         }
-        if m.guest_up() && engine_ready(&m) {
+        if m.guest_up() && engine_ready(m) {
             break;
         }
         if t.elapsed() > Duration::from_secs(90) {
@@ -264,7 +349,12 @@ fn stop(m: &Machine) -> Result<()> {
     };
     unsafe { libc::kill(pid, libc::SIGTERM) };
     let t = Instant::now();
-    while m.pid().is_some() {
+    loop {
+        // if this process started the VM (lwm upgrade), reap it: a zombie looks alive
+        unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
+        if m.pid().is_none() {
+            break;
+        }
         if t.elapsed() > Duration::from_secs(40) {
             unsafe { libc::kill(pid, libc::SIGKILL) };
             bail!("{} did not stop in 40 s; killed it", m.name);

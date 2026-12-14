@@ -228,7 +228,7 @@ pub fn run(m: &Machine) -> Result<()> {
     let ctx = ctx as u32;
     check(krun::krun_set_vm_config(ctx, cfg.cpus, cfg.memory_mib), "set_vm_config")?;
 
-    let cmdline = CString::new(img.meta.cmdline.clone())?;
+    let cmdline = CString::new(format!("{} lwm.image={}", img.meta.cmdline, cfg.image_id))?;
     let (kernel, initrd) = (cstr(&img.kernel())?, cstr(&img.initrd())?);
     check(
         unsafe { krun::krun_set_kernel(ctx, kernel.as_ptr(), img.kernel_format()?, initrd.as_ptr(), cmdline.as_ptr()) },
@@ -302,6 +302,10 @@ pub fn run(m: &Machine) -> Result<()> {
             }
         });
     }
+    std::thread::spawn({
+        let mm = Machine::new(&m.name).unwrap();
+        move || crate::upgrade::background(&mm)
+    });
 
     std::fs::write(m.pid_file(), std::process::id().to_string())?;
     info!("starting VM: {} vCPUs, {} MiB, image {}", cfg.cpus, cfg.memory_mib, img.meta.version);

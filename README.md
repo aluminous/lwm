@@ -44,6 +44,7 @@ the `krun-lite` notes this project grew out of.
 |---|---|
 | `lwm init [NAME] [--cpus N] [--memory MiB] [--disk GiB] [--engine docker\|podman]` | create a machine (`--image REF` or `--image-dir DIR` to pick the image) |
 | `lwm start [NAME] [--foreground]` | start; waits until the engine answers |
+| `lwm upgrade [NAME]` | switch to the newest guest image now; restarts the machine if it's running |
 | `lwm stop [NAME]` | clean shutdown (engine stopped, data disk flushed) |
 | `lwm list` | machines and their sockets |
 | `lwm shell [NAME]` | interactive root shell in the guest |
@@ -56,6 +57,24 @@ the `krun-lite` notes this project grew out of.
 Settings live in `~/.local/share/lwm/machines/NAME/config.toml` (or under
 `$LWM_HOME`): CPUs, memory, mounts, DAX window size, registries, and the
 memory-return knobs. They apply on the next start.
+
+## Upgrades
+
+Machines keep their guest image current. A running machine checks its image
+reference once a day and downloads a newer image in the background; the next
+`lwm start` switches to it. If the new image doesn't come up, lwm goes back to
+the old one and doesn't pick that image automatically again. `lwm upgrade`
+does it all right away.
+
+An upgrade keeps containers, images, volumes, networks and root's home. Other
+changes made to the VM's root filesystem (say, packages installed from
+`lwm shell`) are reset, because they could hide files from the new image. The
+previous root layer stays in `/data/root/upper.prev` until the next upgrade.
+
+To stay on one image, set `auto_upgrade = false` in `config.toml`, or create
+the machine with a digest (`--image ghcr.io/aluminous/lwm-image@sha256:...`).
+`lwm start --foreground` doesn't switch images. The lwm binary itself is
+upgraded separately, with `cargo install --force`.
 
 ## Ports
 

@@ -5,7 +5,9 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::config::home;
 
@@ -98,7 +100,10 @@ fn parse_ref(s: &str) -> Result<Ref> {
 }
 
 fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new().redirects(0).user_agent(concat!("lwm/", env!("CARGO_PKG_VERSION"))).build()
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(10))
+        .timeout_read(Duration::from_secs(30))
+        .redirects(0).user_agent(concat!("lwm/", env!("CARGO_PKG_VERSION"))).build()
 }
 
 /// Anonymous bearer token for pulling, following the registry's WWW-Authenticate challenge.
@@ -157,18 +162,39 @@ fn get(a: &ureq::Agent, url: &str, tok: &Option<String>, accept: &str) -> Result
     Ok(resp)
 }
 
+/// The id `reference` points at now, without downloading the image.
+pub fn resolve(reference: &str) -> Result<String> {
+    let r = parse_ref(reference)?;
+    let a = agent();
+    let tok = token(&a, &r)?;
+    Ok(manifest(&a, &r, &tok, reference)?.0)
+}
+
+/// Fetch the manifest; returns its digest (hex) and body.
+fn manifest(a: &ureq::Agent, r: &Ref, tok: &Option<String>, reference: &str) -> Result<(String, Vec<u8>)> {
+    let accept = "application/vnd.oci.image.manifest.v1+json";
+    let url = format!("https://{}/v2/{}/manifests/{}", r.registry, r.repo, r.reference);
+    let mut body = Vec::new();
+    get(a, &url, tok, accept)?.into_reader().read_to_end(&mut body)?;
+    let id = hex(&Sha256::digest(&body));
+    if r.reference.starts_with("sha256:") && r.reference != format!("sha256:{id}") {
+        bail!("manifest digest mismatch for {reference}");
+    }
+    Ok((id, body))
+}
+
 /// Pull an image into the cache and return its id (the manifest digest, hex).
 pub fn pull(reference: &str) -> Result<String> {
     let r = parse_ref(reference)?;
     let a = agent();
     let tok = token(&a, &r)?;
-    let accept = "application/vnd.oci.image.manifest.v1+json";
-    let url = format!("https://{}/v2/{}/manifests/{}", r.registry, r.repo, r.reference);
-    let mut body = Vec::new();
-    get(&a, &url, &tok, accept)?.into_reader().read_to_end(&mut body)?;
-    let id = hex(&Sha256::digest(&body));
-    if r.reference.starts_with("sha256:") && r.reference != format!("sha256:{id}") {
-        bail!("manifest digest mismatch for {reference}");
+    let (id, body) = manifest(&a, &r, &tok, reference)?;
+    // One download at a time: several machines may want the same image. The lock
+    // goes away with the file handle.
+    std::fs::create_dir_all(home().join("images"))?;
+    let lock = std::fs::File::create(home().join("images/.lock"))?;
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        bail!("locking the image cache: {}", std::io::Error::last_os_error());
     }
     let dir = home().join("images").join(&id);
     if dir.join(".complete").exists() {
@@ -194,6 +220,9 @@ pub fn pull(reference: &str) -> Result<String> {
             .iter()
             .find(|l| l.annotations.get("org.opencontainers.image.title").map(String::as_str) == Some(f))
             .ok_or_else(|| anyhow!("{reference} has no {f}; is it an lwm image?"))?;
+        if dir.join(f).exists() {
+            continue; // verified and complete from an interrupted pull
+        }
         eprintln!("pulling {f} ({} MB)", layer.size >> 20);
         let url = format!("https://{}/v2/{}/blobs/{}", r.registry, r.repo, layer.digest);
         let mut rd = get(&a, &url, &tok, "*/*")?.into_reader();

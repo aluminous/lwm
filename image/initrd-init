@@ -7,7 +7,7 @@ $B mount -t proc proc /proc
 $B mount -t sysfs sys /sys
 $B mount -t devtmpfs dev /dev
 for m in $($B cat /mods.order); do $B insmod /mods/$m 2>/dev/null; done
-die() { echo "lwm-initrd: $*" > /dev/hvc0; $B sleep 5; echo o > /proc/sysrq-trigger; }
+die() { echo "lwm-initrd: $*" > /dev/hvc0; $B sleep 5; echo o > /proc/sysrq-trigger; while :; do $B sleep 1; done; }
 i=0; while [ ! -b /dev/vda ] || [ ! -b /dev/vdb ]; do
   i=$((i+1)); [ $i -gt 100 ] && die "disks did not appear"; $B sleep 0.1
 done
@@ -17,7 +17,29 @@ if ! $B blkid /dev/vdb | $B grep -q 'TYPE="ext4"'; then
   /sbin/mke2fs -q -t ext4 -L lwm-data -E lazy_itable_init=1,lazy_journal_init=1 /dev/vdb || die "mke2fs failed"
 fi
 $B mount -t ext4 -o noatime /dev/vdb /data || die "cannot mount data disk"
-$B mkdir -p /data/root/upper /data/root/work
+# A new image gets a fresh upper layer: files changed on the old image would hide the
+# new image's. Keep what belongs to the user rather than to the image (podman's
+# networks, root's home), and the old layer as upper.prev. The image id is stored in
+# the layer itself, so swapping the directories is one step with updating it.
+R=/data/root
+[ ! -d $R/upper ] && [ -d $R/upper.new ] && $B mv $R/upper.new $R/upper   # interrupted swap
+img=; for w in $($B cat /proc/cmdline); do case $w in lwm.image=*) img=${w#*=};; esac; done
+if [ -n "$img" ] && [ "$($B cat $R/upper/etc/lwm-image 2>/dev/null)" != "$img" ]; then
+  $B rm -rf $R/upper.new; $B mkdir -p $R/upper.new/etc
+  if [ -d $R/upper ]; then
+    echo "lwm-initrd: new image, starting a fresh root layer" > /dev/hvc0
+    if [ -d $R/upper/etc/containers/networks ]; then
+      $B mkdir -p $R/upper.new/etc/containers
+      $B cp -a $R/upper/etc/containers/networks $R/upper.new/etc/containers/ || die "cannot keep podman networks"
+    fi
+    if [ -d $R/upper/root ]; then $B cp -a $R/upper/root $R/upper.new/ || die "cannot keep /root"; fi
+  fi
+  echo "$img" > $R/upper.new/etc/lwm-image; $B sync
+  $B rm -rf $R/upper.prev
+  [ -d $R/upper ] && $B mv $R/upper $R/upper.prev
+  $B mv $R/upper.new $R/upper; $B rm -rf $R/work; $B sync
+fi
+$B mkdir -p $R/upper $R/work
 $B mount -t overlay overlay -o lowerdir=/lower,upperdir=/data/root/upper,workdir=/data/root/work /newroot || die "overlay failed"
 $B mount --move /data /newroot/data
 $B mount --move /lower /newroot/lower

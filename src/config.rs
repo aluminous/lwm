@@ -15,6 +15,9 @@ pub struct Config {
     /// Image reference this machine was created from, and the cached image it boots.
     pub image: String,
     pub image_id: String,
+    /// Download newer images for `image` in the background; the next start uses them.
+    #[serde(default = "default_true")]
+    pub auto_upgrade: bool,
     /// Host directories shared into the guest at the same path.
     #[serde(default = "default_mounts")]
     pub mounts: Vec<Mount>,
@@ -82,6 +85,9 @@ fn default_mounts() -> Vec<Mount> {
         .map(|h| Mount { host: h.to_string(), read_only: false })
         .collect()
 }
+fn default_true() -> bool {
+    true
+}
 fn default_dax() -> u64 {
     512
 }
@@ -98,6 +104,7 @@ impl Config {
             engine: engine.into(),
             image: image.into(),
             image_id: image_id.into(),
+            auto_upgrade: true,
             mounts: default_mounts(),
             dax_mib: default_dax(),
             memory: MemoryConfig::default(),
