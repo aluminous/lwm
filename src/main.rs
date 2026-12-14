@@ -3,6 +3,7 @@ mod forward;
 mod guest;
 mod http;
 mod image;
+mod registries;
 mod sign;
 mod vm;
 
@@ -74,6 +75,9 @@ enum Cmd {
     Shell {
         #[arg(default_value = "default")]
         name: String,
+        /// Send stdin to the command (read until EOF), like `docker exec -i`
+        #[arg(short, long)]
+        interactive: bool,
         #[arg(last = true)]
         cmd: Vec<String>,
     },
@@ -125,7 +129,7 @@ fn real_main(cli: Cli) -> Result<()> {
         Cmd::Start { name, foreground } => start(&name, foreground),
         Cmd::Stop { name } => stop(&Machine::new(&name)?),
         Cmd::List => list(),
-        Cmd::Shell { name, cmd } => shell(&name, cmd),
+        Cmd::Shell { name, interactive, cmd } => shell(&name, interactive, cmd),
         Cmd::Ports { name } => ports(&name),
         Cmd::Env { name } => {
             let m = Machine::new(&name)?;
@@ -291,7 +295,7 @@ fn list() -> Result<()> {
     Ok(())
 }
 
-fn shell(name: &str, cmd: Vec<String>) -> Result<()> {
+fn shell(name: &str, interactive: bool, cmd: Vec<String>) -> Result<()> {
     let m = Machine::new(name)?;
     m.config()?;
     if m.pid().is_none() {
@@ -301,8 +305,9 @@ fn shell(name: &str, cmd: Vec<String>) -> Result<()> {
         return guest::session(&m.sock("shell.sock"));
     }
     let line = cmd.join(" ");
+    // Only with -i: a script's or CI job's stdin may never reach EOF.
     let mut input = Vec::new();
-    if unsafe { libc::isatty(0) } == 0 {
+    if interactive {
         std::io::Read::read_to_end(&mut std::io::stdin(), &mut input)?;
     }
     let stdin = if input.is_empty() { None } else { Some(input.as_slice()) };

@@ -2,6 +2,8 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+use crate::registries::Registries;
+
 /// Per-machine settings, stored as `config.toml` in the machine directory.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Config {
@@ -27,6 +29,9 @@ pub struct Config {
     /// Mac's addresses too. Off by default: they're published on 127.0.0.1 only.
     #[serde(default)]
     pub expose_all: bool,
+    /// Extra CA certificates, registry mirrors and insecure registries.
+    #[serde(default, skip_serializing_if = "Registries::is_empty")]
+    pub registries: Registries,
     /// Path to gvproxy; found automatically when unset.
     #[serde(default)]
     pub gvproxy: Option<String>,
@@ -97,6 +102,7 @@ impl Config {
             dax_mib: default_dax(),
             memory: MemoryConfig::default(),
             expose_all: false,
+            registries: Registries::default(),
             gvproxy: None,
             log_level: default_log_level(),
         }

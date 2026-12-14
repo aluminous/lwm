@@ -47,15 +47,15 @@ the `krun-lite` notes this project grew out of.
 | `lwm stop [NAME]` | clean shutdown (engine stopped, data disk flushed) |
 | `lwm list` | machines and their sockets |
 | `lwm shell [NAME]` | interactive root shell in the guest |
-| `lwm shell [NAME] -- CMD` | run a command (stdin and exit status pass through) |
+| `lwm shell [NAME] [-i] -- CMD` | run a command; its exit status passes through, and `-i` sends stdin |
 | `lwm env [NAME]` | `export DOCKER_HOST=...` |
 | `lwm ports [NAME]` | published ports, and ports that couldn't be published |
 | `lwm logs [NAME]` | lwm, libkrun and guest console logs |
 | `lwm rm [NAME]` | delete a machine and its data |
 
 Settings live in `~/.local/share/lwm/machines/NAME/config.toml` (or under
-`$LWM_HOME`): CPUs, memory, mounts, DAX window size, and the memory-return
-knobs. They apply on the next start.
+`$LWM_HOME`): CPUs, memory, mounts, DAX window size, registries, and the
+memory-return knobs. They apply on the next start.
 
 ## Ports
 
@@ -70,6 +70,41 @@ on loopback. Ports bound only to `::1` aren't forwarded, and neither are
 A port that's already taken on the Mac can't be published. Port 5000, for
 example, belongs to AirPlay Receiver. The container still starts, so check
 with `lwm ports`, which lists published ports and the ones that failed.
+
+## Registries: CA certificates and mirrors
+
+Add a `[registries]` table to the machine's `config.toml`, then restart the
+machine:
+
+```toml
+[registries]
+# PEM files on the Mac, trusted by the engine (and curl etc.) in the VM
+ca_certs = ["~/certs/corp-root-ca.pem"]
+
+# plain HTTP, or a certificate that can't be verified
+insecure = ["registry.lab:5000"]
+
+[registries.mirrors]
+# pulls try the mirrors in order, then the registry itself
+"docker.io" = ["https://mirror.corp.example"]
+"ghcr.io" = ["harbor.corp.example/ghcr-proxy"]
+"quay.io" = ["http://10.0.0.5:5000"]
+```
+
+A mirror is `host[:port]`, optionally followed by a `/namespace`, such as a
+Harbor proxy-cache project. `https://` is assumed. Mirrors work for any
+registry with both engines:
+
+- **Docker** gets one containerd `hosts.toml` per registry under
+  `/etc/docker/certs.d/` in the VM. Docker 29 uses the containerd image store,
+  so this works beyond Docker Hub. `daemon.json`'s `registry-mirrors` only
+  covers Docker Hub.
+- **Podman** gets `/etc/containers/registries.conf.d/50-lwm.conf`. This path
+  isn't verified end to end yet.
+
+The CA certificates go into the VM's system trust store. Images you build and
+containers you run keep their own trust stores. That includes kind's nodes,
+which also need their own mirror settings (`containerdConfigPatches`).
 
 ## Tested with
 

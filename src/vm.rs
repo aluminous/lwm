@@ -202,6 +202,7 @@ pub fn run(m: &Machine) -> Result<()> {
     }
     std::fs::create_dir_all(m.guest_config_dir())?;
     std::fs::write(m.guest_config_dir().join("guest.env"), cfg.guest_env(&m.name))?;
+    cfg.registries.write(&cfg.engine, &m.guest_config_dir().join("etc")).context("[registries] in config.toml")?;
 
     // Block the stop signals in every thread; one thread waits for them.
     unsafe {

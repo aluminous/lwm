@@ -32,6 +32,17 @@ for m in $HOST_MOUNTS; do
   mkdir -p "${m#*:}" && mount -t virtiofs "${m%%:*}" "${m#*:}" || log "mount ${m} failed"
 done
 
+# files generated from config.toml (e.g. [registries]); undo the previous boot's first
+old=$(cat /etc/lwm-managed 2>/dev/null); rm -f /etc/lwm-managed
+for f in $old; do rm -f "$f"; rmdir -p --ignore-fail-on-non-empty "${f%/*}" 2>/dev/null; done
+if [ -d /run/lwm/config/etc ]; then
+  (cd /run/lwm/config/etc && find . -type f | sed 's|^\.|/etc|') > /etc/lwm-managed
+  cp -R /run/lwm/config/etc/. /etc/
+fi
+# rebuild the trust store only when lwm's CA certificates changed (it takes a moment)
+case "$old$(cat /etc/lwm-managed 2>/dev/null)" in *ca-trust*)
+  update-ca-trust extract || log "update-ca-trust failed";; esac
+
 # engine state goes straight on ext4 (overlay2 can't sit on the overlay root)
 for d in docker containers; do mkdir -p /data/$d /var/lib/$d; mount --bind /data/$d /var/lib/$d; done
 
@@ -54,6 +65,9 @@ ln -sf /run/engine.sock /run/docker.sock; ln -sfn /run /var/run 2>/dev/null
 socat -t 86400 VSOCK-LISTEN:1024,reuseaddr,fork EXEC:/usr/lib/lwm/exec,stderr &
 socat -t 86400 VSOCK-LISTEN:1025,reuseaddr,fork EXEC:/usr/lib/lwm/session,pty,setsid,ctty,stderr,echo=0 &
 socat -t 86400 VSOCK-LISTEN:2375,reuseaddr,fork UNIX-CONNECT:/run/engine.sock &
+# The host connects as soon as it sees "up". A connection to a port that isn't
+# listening yet can hang in libkrun's vsock muxer, so wait for all three.
+for i in $(seq 200); do [ "$(ss -lH --vsock | wc -l)" -ge 3 ] && break; sleep 0.02; done
 log "up $(date -u +%FT%TZ)"
 trap '/usr/lib/lwm/poweroff' TERM INT
 while :; do wait; sleep 1; done
