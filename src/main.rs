@@ -5,6 +5,7 @@ mod http;
 mod image;
 mod registries;
 mod sign;
+mod status;
 mod upgrade;
 mod vm;
 
@@ -74,6 +75,11 @@ enum Cmd {
         #[arg(default_value = "default")]
         name: String,
     },
+    /// Show a machine's state, resource use and image; fails unless its engine answers
+    Status {
+        #[arg(default_value = "default")]
+        name: String,
+    },
     /// List machines
     #[command(alias = "ls")]
     List,
@@ -135,6 +141,12 @@ fn real_main(cli: Cli) -> Result<()> {
         Cmd::Start { name, foreground } => start(&name, foreground),
         Cmd::Upgrade { name } => upgrade(&name),
         Cmd::Stop { name } => stop(&Machine::new(&name)?),
+        Cmd::Status { name } => {
+            if !status::show(&Machine::new(&name)?)? {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
         Cmd::List => list(),
         Cmd::Shell { name, interactive, cmd } => shell(&name, interactive, cmd),
         Cmd::Ports { name } => ports(&name),
@@ -426,16 +438,21 @@ fn rm(name: &str, force: bool) -> Result<()> {
     Ok(())
 }
 
+/// The forwarder's record of published and failed ports; empty before it has written one.
+fn ports_doc(m: &Machine) -> Result<serde_json::Value> {
+    Ok(match std::fs::read(m.sock("ports.json")) {
+        Ok(b) => serde_json::from_slice(&b)?,
+        Err(_) => serde_json::json!({}),
+    })
+}
+
 fn ports(name: &str) -> Result<()> {
     let m = Machine::new(name)?;
     m.config()?;
     if m.pid().is_none() {
         bail!("{name} is not running");
     }
-    let doc: serde_json::Value = match std::fs::read(m.sock("ports.json")) {
-        Ok(b) => serde_json::from_slice(&b)?,
-        Err(_) => serde_json::json!({}),
-    };
+    let doc = ports_doc(&m)?;
     let show = |v: &serde_json::Value| {
         let host = v["host"].as_str().unwrap_or("");
         let host = if host.starts_with(':') { format!("*{host}") } else { host.to_string() };
