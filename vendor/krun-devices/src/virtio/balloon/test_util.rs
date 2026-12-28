@@ -1,30 +1,45 @@
 //! A balloon device whose free page reporting queue the tests fill the way a guest does.
 
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use utils::epoll::{EpollEvent, EventSet};
-use utils::eventfd::{EventFd, EFD_NONBLOCK};
+use utils::eventfd::{EFD_NONBLOCK, EventFd};
 use vm_memory::{GuestAddress, GuestMemoryMmap};
 
 use super::defs::NUM_QUEUES;
 use super::device::{Balloon, FRQ_INDEX};
-use crate::legacy::DummyIrqChip;
+use crate::virtio::device::{InterruptHandler, InterruptType};
 use crate::virtio::queue::tests::VirtQueue;
 use crate::virtio::queue::{VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE};
-use crate::virtio::{DeviceQueue, InterruptTransport, Queue, VirtioDevice, VIRTIO_MMIO_INT_VRING};
+use crate::virtio::{DeviceQueue, InterruptTransport, Queue, VirtioDevice};
+
+/// Records whether the device signaled its used queues.
+#[derive(Default)]
+struct UsedQueueSignal(AtomicBool);
+
+impl InterruptHandler for UsedQueueSignal {
+    fn try_signal(&self, interrupt: InterruptType) -> std::result::Result<(), crate::Error> {
+        if let InterruptType::UsedQueue = interrupt {
+            self.0.store(true, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+}
 
 pub(super) struct TestDevice<'a> {
     pub(super) balloon: Balloon,
     pub(super) frq: VirtQueue<'a>,
-    interrupt: InterruptTransport,
+    used_queue_signal: Arc<UsedQueueSignal>,
 }
 
 impl<'a> TestDevice<'a> {
     /// Attaches and activates a balloon whose free page reporting queue is at the start of `mem`.
     pub(super) fn new(mem: &'a GuestMemoryMmap) -> Self {
-        let mut balloon = Balloon::new().unwrap();
+        Self::with_balloon(mem, Balloon::new().unwrap())
+    }
 
+    pub(super) fn with_balloon(mem: &'a GuestMemoryMmap, mut balloon: Balloon) -> Self {
         let frq = VirtQueue::new(GuestAddress(0), mem, 16);
         let queues = (0..NUM_QUEUES)
             .map(|i| {
@@ -36,16 +51,14 @@ impl<'a> TestDevice<'a> {
                 DeviceQueue::new(queue, Arc::new(EventFd::new(EFD_NONBLOCK).unwrap()))
             })
             .collect();
-        let interrupt =
-            InterruptTransport::new(DummyIrqChip::new().into(), "balloon".into()).unwrap();
-        balloon
-            .activate(mem.clone(), interrupt.clone(), queues)
-            .unwrap();
+        let used_queue_signal = Arc::new(UsedQueueSignal::default());
+        let interrupt = InterruptTransport::from_handler(used_queue_signal.clone());
+        balloon.activate(mem.clone(), interrupt, queues).unwrap();
 
         Self {
             balloon,
             frq,
-            interrupt,
+            used_queue_signal,
         }
     }
 
@@ -83,6 +96,6 @@ impl<'a> TestDevice<'a> {
     }
 
     pub(super) fn signaled(&self) -> bool {
-        self.interrupt.status().load(Ordering::SeqCst) & VIRTIO_MMIO_INT_VRING as usize != 0
+        self.used_queue_signal.0.load(Ordering::SeqCst)
     }
 }

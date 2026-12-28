@@ -6,11 +6,15 @@ mod linux;
 mod macos;
 #[cfg(test)]
 mod test_util;
+#[cfg(target_os = "windows")]
+mod windows;
 
 #[cfg(target_os = "linux")]
 use self::linux::FreePageReclaim;
 #[cfg(target_os = "macos")]
 use self::macos::FreePageReclaim;
+#[cfg(target_os = "windows")]
+use self::windows::FreePageReclaim;
 
 pub use self::defs::uapi::VIRTIO_ID_BALLOON as TYPE_BALLOON;
 pub use self::device::Balloon;
@@ -33,6 +37,7 @@ mod defs {
 }
 
 /// How the balloon gives the pages of free page reports back to the host.
+#[cfg_attr(feature = "ffi", ffier::export)]
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FreePageReportingMode {

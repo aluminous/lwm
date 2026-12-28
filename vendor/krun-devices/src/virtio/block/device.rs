@@ -6,38 +6,48 @@
 // found in the THIRD-PARTY file.
 
 use std::cmp;
-use std::convert::From;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
+use std::mem::size_of;
+use std::num::NonZeroUsize;
 #[cfg(target_os = "linux")]
 use std::os::linux::fs::MetadataExt;
 #[cfg(target_os = "macos")]
 use std::os::macos::fs::MetadataExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::result;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
 
 use imago::{
-    file::File as ImagoFile, qcow2::Qcow2, raw::Raw, vmdk::Vmdk, DynStorage, FormatDriverBuilder,
-    PermissiveImplicitOpenGate, Storage, StorageOpenOptions, SyncFormatAccess,
+    DynStorage, FormatAccess, FormatDriverBuilder, PermissiveImplicitOpenGate, Storage,
+    StorageOpenOptions, file::File as ImagoFile, qcow2::Qcow2, raw::Raw, vmdk::Vmdk,
 };
 use log::{error, warn};
-use utils::eventfd::{EventFd, EFD_NONBLOCK};
+use utils::eventfd::{EFD_NONBLOCK, EventFd};
 use virtio_bindings::{
     virtio_blk::*, virtio_config::VIRTIO_F_VERSION_1, virtio_ring::VIRTIO_RING_F_EVENT_IDX,
 };
 use vm_memory::{ByteValued, GuestMemoryMmap};
 
+#[cfg(target_os = "windows")]
+use std::mem::MaybeUninit;
+#[cfg(target_os = "windows")]
+use std::os::windows::io::AsRawHandle;
+#[cfg(target_os = "windows")]
+use windows_sys::Win32::Storage::FileSystem::{
+    BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+};
+
 use super::worker::BlockWorker;
 use super::{
-    super::{ActivateResult, DeviceQueue, DeviceState, QueueConfig, VirtioDevice, TYPE_BLOCK},
+    super::{ActivateResult, DeviceQueue, DeviceState, QueueConfig, TYPE_BLOCK, VirtioDevice},
     Error, NUM_QUEUES, QUEUE_CONFIG, SECTOR_SHIFT, SECTOR_SIZE,
 };
 
 use crate::virtio::{
-    block::{ImageType, SyncMode},
     ActivateError, InterruptTransport,
+    block::{DiskFormat, SyncMode},
 };
 
 /// Configuration options for disk caching.
@@ -56,9 +66,13 @@ pub enum CacheType {
 impl CacheType {
     /// Picks the appropriate cache type based on disk image or device path.
     /// Special files like `/dev/rdisk*` on macOS do not support flush/sync.
-    pub fn auto(_path: &str) -> CacheType {
+    pub fn auto(_path: &Path) -> CacheType {
         #[cfg(target_os = "macos")]
-        if _path.starts_with("/dev/rdisk") {
+        if _path
+            .as_os_str()
+            .as_encoded_bytes()
+            .starts_with(b"/dev/rdisk")
+        {
             return CacheType::Unsafe;
         }
         CacheType::Writeback
@@ -68,18 +82,18 @@ impl CacheType {
 /// Helper object for setting up all `Block` fields derived from its backing file.
 pub(crate) struct DiskProperties {
     cache_type: CacheType,
-    pub(crate) file: Arc<Mutex<SyncFormatAccess<Box<dyn DynStorage>>>>,
+    pub(crate) file: Arc<RwLock<FormatAccess<Box<dyn DynStorage>>>>,
     nsectors: u64,
     image_id: Vec<u8>,
 }
 
 impl DiskProperties {
     pub fn new(
-        disk_image: Arc<Mutex<SyncFormatAccess<Box<dyn DynStorage>>>>,
+        disk_image: Arc<RwLock<FormatAccess<Box<dyn DynStorage>>>>,
         disk_image_id: Vec<u8>,
         cache_type: CacheType,
     ) -> io::Result<Self> {
-        let disk_size = disk_image.lock().unwrap().size();
+        let disk_size = disk_image.read().unwrap().size();
 
         // We only support disk size, which uses the first two words of the configuration space.
         // If the image is not a multiple of the sector size, the tail bits are not exposed.
@@ -107,14 +121,32 @@ impl DiskProperties {
     }
 
     fn build_device_id(disk_file: &File) -> result::Result<String, Error> {
-        let blk_metadata = disk_file.metadata().map_err(Error::GetFileMetadata)?;
         // This is how kvmtool does it.
-        let device_id = format!(
-            "{}{}{}",
-            blk_metadata.st_dev(),
-            blk_metadata.st_rdev(),
-            blk_metadata.st_ino()
-        );
+        #[cfg(unix)]
+        let device_id = {
+            let blk_metadata = disk_file.metadata().map_err(Error::GetFileMetadata)?;
+            format!(
+                "{}{}{}",
+                blk_metadata.st_dev(),
+                blk_metadata.st_rdev(),
+                blk_metadata.st_ino()
+            )
+        };
+        #[cfg(target_os = "windows")]
+        let device_id = {
+            let mut info = MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::zeroed();
+            let ret =
+                unsafe { GetFileInformationByHandle(disk_file.as_raw_handle(), info.as_mut_ptr()) };
+            if ret != 0 {
+                let info = unsafe { info.assume_init() };
+                format!(
+                    "{}{}{}",
+                    info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow
+                )
+            } else {
+                return Err(Error::GetFileMetadata(io::Error::last_os_error()));
+            }
+        };
         Ok(device_id)
     }
 
@@ -155,11 +187,11 @@ impl Drop for DiskProperties {
         match self.cache_type {
             CacheType::Writeback => {
                 // flush() first to force any cached data out.
-                if self.file.lock().unwrap().flush().is_err() {
+                if self.file.write().unwrap().flush().is_err() {
                     error!("Failed to flush block data on drop.");
                 }
                 // Sync data out to physical media on host.
-                if self.file.lock().unwrap().sync().is_err() {
+                if self.file.write().unwrap().sync().is_err() {
                     error!("Failed to sync block data on drop.")
                 }
             }
@@ -215,10 +247,12 @@ pub struct Block {
     // Host file and properties.
     disk: Option<DiskProperties>,
     cache_type: CacheType,
-    disk_image: Arc<Mutex<SyncFormatAccess<Box<dyn DynStorage>>>>,
+    disk_image: Arc<RwLock<FormatAccess<Box<dyn DynStorage>>>>,
     disk_image_id: Vec<u8>,
     worker_thread: Option<JoinHandle<()>>,
     worker_stopfd: EventFd,
+    parallel_reads: bool,
+    read_pool_size: Option<NonZeroUsize>,
 
     // Virtio fields.
     pub(crate) avail_features: u64,
@@ -242,16 +276,18 @@ impl Block {
         id: String,
         partuuid: Option<String>,
         cache_type: CacheType,
-        disk_image_path: String,
-        disk_image_format: ImageType,
+        disk_image_path: PathBuf,
+        disk_image_format: DiskFormat,
         is_disk_read_only: bool,
         direct_io: bool,
         sync_mode: SyncMode,
+        parallel_reads: bool,
+        read_pool_size: Option<NonZeroUsize>,
     ) -> io::Result<Block> {
         let disk_image = OpenOptions::new()
             .read(true)
             .write(!is_disk_read_only)
-            .open(PathBuf::from(&disk_image_path))?;
+            .open(&disk_image_path)?;
 
         let disk_image_id = DiskProperties::build_disk_image_id(&disk_image, &id);
 
@@ -262,36 +298,34 @@ impl Block {
 
         #[cfg(target_os = "macos")]
         let file_opts = file_opts.relaxed_sync(sync_mode == SyncMode::Relaxed);
-        let file = ImagoFile::open_sync(file_opts)?;
+        let file = ImagoFile::open(file_opts)?;
         let discard_alignment = file.discard_align();
 
         let disk_image = match disk_image_format {
-            ImageType::Qcow2 => {
+            DiskFormat::Qcow2 => {
                 let mut qcow2 =
-                    Qcow2::<Box<dyn DynStorage>, Arc<imago::FormatAccess<_>>>::open_image_sync(
+                    Qcow2::<Box<dyn DynStorage>, Arc<imago::FormatAccess<_>>>::open_image(
                         Box::new(file),
                         !is_disk_read_only,
                     )?;
-                qcow2.open_implicit_dependencies_sync()?;
-                SyncFormatAccess::new(qcow2)?
+                qcow2.open_implicit_dependencies()?;
+                FormatAccess::new(qcow2)
             }
-            ImageType::Raw => {
-                let raw = Raw::<Box<dyn DynStorage>>::open_image_sync(
-                    Box::new(file),
-                    !is_disk_read_only,
-                )?;
-                SyncFormatAccess::new(raw)?
+            DiskFormat::Raw => {
+                let raw =
+                    Raw::<Box<dyn DynStorage>>::open_image(Box::new(file), !is_disk_read_only)?;
+                FormatAccess::new(raw)
             }
-            ImageType::Vmdk => {
+            DiskFormat::Vmdk => {
                 let vmdk = Vmdk::<Box<dyn DynStorage>, Arc<imago::FormatAccess<_>>>::builder(
                     Box::new(file),
                 )
-                .open_sync(PermissiveImplicitOpenGate::default())?;
-                SyncFormatAccess::new(vmdk)?
+                .open(PermissiveImplicitOpenGate::default())?;
+                FormatAccess::new(vmdk)
             }
         };
 
-        let disk_image = Arc::new(Mutex::new(disk_image));
+        let disk_image = Arc::new(RwLock::new(disk_image));
 
         let disk_properties =
             DiskProperties::new(disk_image.clone(), disk_image_id.clone(), cache_type)?;
@@ -337,6 +371,8 @@ impl Block {
             device_state: DeviceState::Inactive,
             worker_thread: None,
             worker_stopfd: EventFd::new(EFD_NONBLOCK)?,
+            parallel_reads,
+            read_pool_size,
         })
     }
 
@@ -367,6 +403,10 @@ impl VirtioDevice for Block {
 
     fn queue_config(&self) -> &[QueueConfig] {
         &QUEUE_CONFIG
+    }
+
+    fn config_len(&self) -> Option<u32> {
+        Some(size_of::<VirtioBlkConfig>() as u32)
     }
 
     fn avail_features(&self) -> u64 {
@@ -434,6 +474,8 @@ impl VirtioDevice for Block {
             mem.clone(),
             disk,
             self.worker_stopfd.try_clone().unwrap(),
+            self.parallel_reads,
+            self.read_pool_size,
         );
         self.worker_thread = Some(worker.run());
 
@@ -456,36 +498,32 @@ impl VirtioDevice for Block {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::tempfile;
 
-    use utils::tempfile::TempFile;
+    fn backing_file() -> File {
+        let file = tempfile().expect("create backing file");
+        file.set_len(SECTOR_SIZE).expect("size backing file");
+        file
+    }
 
     #[test]
     fn disk_image_id_prefers_supplied_block_id() {
-        let backing = TempFile::new().expect("create backing file");
-        backing
-            .as_file()
-            .set_len(SECTOR_SIZE)
-            .expect("size backing file");
-
-        let image_id = DiskProperties::build_disk_image_id(backing.as_file(), "workload-rootfs");
+        let image_id = DiskProperties::build_disk_image_id(&backing_file(), "workload-rootfs");
 
         assert_eq!(image_id.len(), VIRTIO_BLK_ID_BYTES as usize);
         assert_eq!(&image_id[..b"workload-rootfs".len()], b"workload-rootfs");
-        assert!(image_id[b"workload-rootfs".len()..]
-            .iter()
-            .all(|byte| *byte == 0));
+        assert!(
+            image_id[b"workload-rootfs".len()..]
+                .iter()
+                .all(|byte| *byte == 0)
+        );
     }
 
     #[test]
     fn disk_image_id_truncates_supplied_block_id_to_virtio_limit() {
-        let backing = TempFile::new().expect("create backing file");
-        backing
-            .as_file()
-            .set_len(SECTOR_SIZE)
-            .expect("size backing file");
         let long_id = "volume-name-that-is-longer-than-virtio-limit";
 
-        let image_id = DiskProperties::build_disk_image_id(backing.as_file(), long_id);
+        let image_id = DiskProperties::build_disk_image_id(&backing_file(), long_id);
 
         assert_eq!(image_id.len(), VIRTIO_BLK_ID_BYTES as usize);
         assert_eq!(
@@ -496,13 +534,7 @@ mod tests {
 
     #[test]
     fn disk_image_id_accepts_empty_block_id() {
-        let backing = TempFile::new().expect("create backing file");
-        backing
-            .as_file()
-            .set_len(SECTOR_SIZE)
-            .expect("size backing file");
-
-        let image_id = DiskProperties::build_disk_image_id(backing.as_file(), "");
+        let image_id = DiskProperties::build_disk_image_id(&backing_file(), "");
 
         assert_eq!(image_id.len(), VIRTIO_BLK_ID_BYTES as usize);
     }

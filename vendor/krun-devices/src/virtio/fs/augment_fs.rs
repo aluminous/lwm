@@ -29,7 +29,9 @@ use super::filesystem::{
 };
 use super::fuse;
 use super::inode_alloc::InodeAllocator;
-use super::virtual_entry::{VirtualDirEntry, VirtualEntry, VirtualEntryContent, VIRTUAL_BLKSIZE};
+use super::virtual_entry::{VIRTUAL_BLKSIZE, VirtualDirEntry, VirtualEntry, VirtualEntryContent};
+#[cfg(target_os = "windows")]
+use super::windows::fs_utils;
 use crate::virtio::bindings;
 use crate::virtio::linux_errno;
 
@@ -53,7 +55,9 @@ pub struct AugmentFs<T> {
     name_to_inode: RwLock<HashMap<(Inode, CString), Inode>>,
     /// Maps virtual inode number → (mode, inode data). One-shot entries are
     /// removed from this map on release.
-    inodes: RwLock<HashMap<Inode, VirtualEntry>>,
+    inodes: RwLock<HashMap<Inode, VirtualEntry<'static>>>,
+    /// When set, enables the virtiofs exit-code ioctl (`0x7602`) on the mount's root directory.
+    exit_code: Option<Arc<AtomicI32>>,
 }
 
 impl<T: FileSystem<Inode = Inode, Handle = Handle>> AugmentFs<T> {
@@ -62,7 +66,12 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> AugmentFs<T> {
     /// `entries` are registered as virtual inodes in the root directory.
     /// Inode numbers are obtained from `inode_alloc`, the same allocator
     /// used by the inner filesystem.
-    pub fn new(inner: T, inode_alloc: &InodeAllocator, entries: Vec<VirtualDirEntry>) -> Self {
+    pub fn new(
+        inner: T,
+        inode_alloc: &InodeAllocator,
+        entries: Vec<VirtualDirEntry<'static>>,
+        exit_code: Option<Arc<AtomicI32>>,
+    ) -> Self {
         let mut name_to_inode = HashMap::new();
         let mut inodes = HashMap::new();
 
@@ -78,15 +87,16 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> AugmentFs<T> {
             inner,
             name_to_inode: RwLock::new(name_to_inode),
             inodes: RwLock::new(inodes),
+            exit_code,
         }
     }
 
     fn register_entries(
         parent: Inode,
-        entries: Vec<VirtualDirEntry>,
+        entries: Vec<VirtualDirEntry<'static>>,
         inode_alloc: &InodeAllocator,
         name_to_inode: &mut HashMap<(Inode, CString), Inode>,
-        inodes: &mut HashMap<Inode, VirtualEntry>,
+        inodes: &mut HashMap<Inode, VirtualEntry<'static>>,
     ) {
         for entry in entries {
             let ino = inode_alloc.next();
@@ -313,7 +323,11 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> FileSystem for AugmentFs<T> 
                 if vnode.is_dir() {
                     return Err(linux_errno::eisdir());
                 }
-                if (flags as i32 & libc::O_ACCMODE) != libc::O_RDONLY {
+                #[cfg(not(target_os = "windows"))]
+                let acc_mode = libc::O_ACCMODE;
+                #[cfg(target_os = "windows")]
+                let acc_mode = fs_utils::O_ACCMODE;
+                if (flags as i32 & acc_mode) != libc::O_RDONLY {
                     return Err(linux_errno::eacces());
                 }
                 return Ok((Some(VIRTUAL_HANDLE), OpenOptions::empty()));
@@ -567,7 +581,11 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> FileSystem for AugmentFs<T> 
 
     fn access(&self, ctx: Context, inode: Inode, mask: u32) -> io::Result<()> {
         if self.is_virtual(inode) {
-            if mask & (libc::W_OK as u32) != 0 {
+            #[cfg(not(target_os = "windows"))]
+            let w_ok = libc::W_OK;
+            #[cfg(target_os = "windows")]
+            let w_ok = fs_utils::W_OK;
+            if mask & (w_ok as u32) != 0 {
                 return Err(linux_errno::eacces());
             }
             return Ok(());
@@ -588,15 +606,19 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> FileSystem for AugmentFs<T> 
             if let Some(vnode) = inodes.get(&inode) {
                 let size = vnode.data().ok_or_else(linux_errno::eisdir)?.len() as u64;
                 // FUSE lseek is only called for SEEK_DATA/SEEK_HOLE.
+                #[cfg(not(target_os = "windows"))]
+                let (seek_data, seek_hole) = (libc::SEEK_DATA, libc::SEEK_HOLE);
+                #[cfg(target_os = "windows")]
+                let (seek_data, seek_hole) = (fs_utils::SEEK_DATA, fs_utils::SEEK_HOLE);
                 return match whence as i32 {
-                    libc::SEEK_DATA => {
+                    w if w == seek_data => {
                         if offset < size {
                             Ok(offset)
                         } else {
                             Err(linux_errno::enxio())
                         }
                     }
-                    libc::SEEK_HOLE => {
+                    w if w == seek_hole => {
                         if offset < size {
                             Ok(size)
                         } else {
@@ -690,7 +712,7 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> FileSystem for AugmentFs<T> 
                 // TODO: implement DAX for virtual files on macOS.
                 // Needs a shared memory region manager (see setupmapping
                 // in macos/passthrough.rs for the real-file DAX path).
-                #[cfg(target_os = "macos")]
+                #[cfg(not(target_os = "linux"))]
                 {
                     let _ = data;
                     return Err(linux_errno::enosys());
@@ -740,21 +762,27 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> FileSystem for AugmentFs<T> 
         arg: u64,
         in_size: u32,
         out_size: u32,
-        exit_code: &Arc<AtomicI32>,
     ) -> io::Result<Vec<u8>> {
         // We can't use nix::request_code_none here since it's system-dependent
         // and we need the value from Linux.
         const VIRTIO_IOC_EXIT_CODE_REQ: u32 = 0x7602;
 
-        match cmd {
-            VIRTIO_IOC_EXIT_CODE_REQ => {
-                exit_code.store(arg as i32, Ordering::SeqCst);
-                Ok(Vec::new())
+        if cmd == VIRTIO_IOC_EXIT_CODE_REQ
+            && inode == fuse::ROOT_ID
+            && let Some(exit_code) = &self.exit_code
+        {
+            // FUSE omits the UID for ioctl requests when idmapped mounts are
+            // enabled, but still sends the PID of the caller.
+            let init_without_uid = ctx.uid == u32::MAX && ctx.pid == 1;
+            if ctx.uid != 0 && !init_without_uid {
+                return Err(linux_errno::eperm());
             }
-            _ => self.inner.ioctl(
-                ctx, inode, handle, flags, cmd, arg, in_size, out_size, exit_code,
-            ),
+            exit_code.store(arg as i32, Ordering::SeqCst);
+            return Ok(Vec::new());
         }
+
+        self.inner
+            .ioctl(ctx, inode, handle, flags, cmd, arg, in_size, out_size)
     }
 }
 
@@ -837,6 +865,7 @@ mod tests {
                     content: VirtualEntryContent::File { data: b"virtual" },
                 },
             }],
+            None,
         )
     }
 
@@ -900,5 +929,53 @@ mod tests {
         })
         .unwrap();
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn exit_code_ioctl_disabled_without_target() {
+        let fs = overlay_fs(false);
+        let err = fs
+            .ioctl(CTX, fuse::ROOT_ID, 0, 0, 0x7602, 42, 0, 0)
+            .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(bindings::LINUX_ENOSYS));
+    }
+
+    #[test]
+    fn exit_code_ioctl_checks_caller_and_root_inode() {
+        let exit_code = Arc::new(AtomicI32::new(i32::MAX));
+        let fs = AugmentFs::new(
+            DirectoryFs,
+            &Arc::new(InodeAllocator::new()),
+            Vec::new(),
+            Some(exit_code.clone()),
+        );
+
+        for (uid, pid) in [(1000, 10), (1000, 1), (u32::MAX, 10)] {
+            let ctx = Context { uid, pid, ..CTX };
+            let err = fs
+                .ioctl(ctx, fuse::ROOT_ID, 0, 0, 0x7602, 42, 0, 0)
+                .unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(linux_errno::LINUX_EPERM));
+            assert_eq!(exit_code.load(Ordering::SeqCst), i32::MAX);
+        }
+
+        let err = fs
+            .ioctl(CTX, HOST_INODE, 0, 0, 0x7602, 42, 0, 0)
+            .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(bindings::LINUX_ENOSYS));
+        assert_eq!(exit_code.load(Ordering::SeqCst), i32::MAX);
+
+        fs.ioctl(CTX, fuse::ROOT_ID, 0, 0, 0x7602, 42, 0, 0)
+            .unwrap();
+        assert_eq!(exit_code.load(Ordering::SeqCst), 42);
+
+        let init_without_uid = Context {
+            uid: u32::MAX,
+            gid: u32::MAX,
+            pid: 1,
+        };
+        fs.ioctl(init_without_uid, fuse::ROOT_ID, 0, 0, 0x7602, 127, 0, 0)
+            .unwrap();
+        assert_eq!(exit_code.load(Ordering::SeqCst), 127);
     }
 }

@@ -15,7 +15,6 @@ pub mod balloon;
 #[allow(dead_code)]
 #[allow(non_camel_case_types)]
 pub mod bindings;
-#[cfg(feature = "blk")]
 pub mod block;
 pub mod console;
 pub mod descriptor_utils;
@@ -25,17 +24,20 @@ pub mod file_traits;
 pub mod fs;
 #[cfg(feature = "gpu")]
 pub mod gpu;
-#[cfg(feature = "input")]
+#[cfg(all(unix, feature = "input"))]
 pub mod input;
 pub mod linux_errno;
 mod mmio;
 #[cfg(feature = "net")]
 pub mod net;
+mod pci;
 mod queue;
 #[cfg(not(feature = "tee"))]
 pub mod rng;
-#[cfg(feature = "snd")]
-pub mod snd;
+#[cfg(target_os = "linux")]
+pub mod rtc;
+#[cfg(feature = "vhost-user")]
+pub mod vhost_user;
 pub mod vsock;
 
 #[cfg(not(feature = "tee"))]
@@ -51,12 +53,31 @@ pub use self::gpu::*;
 pub use self::mmio::*;
 #[cfg(feature = "net")]
 pub use self::net::Net;
+pub use self::pci::*;
 pub use self::queue::{Descriptor, DescriptorChain, Queue};
 #[cfg(not(feature = "tee"))]
 pub use self::rng::*;
-#[cfg(feature = "snd")]
-pub use self::snd::Snd;
+#[cfg(target_os = "linux")]
+pub use self::rtc::*;
+#[cfg(feature = "vhost-user")]
+pub use self::vhost_user::VhostUserDevice;
 pub use self::vsock::*;
+
+/// Host socket channels supported by the cross-domain capset.
+#[cfg_attr(
+    feature = "ffi",
+    ffier::export(cfg = "all(feature = \"gpu\", target_os = \"linux\")")
+)]
+#[cfg_attr(not(feature = "ffi"), cfg(all(feature = "gpu", target_os = "linux")))]
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CrossDomainChannel {
+    Wayland = 0x01,
+    PipeWire = 0x10,
+    X11 = 0x11,
+    DbusSession = 0x12,
+    DbusSystem = 0x13,
+}
 
 /// When the driver initializes the device, it lets the device know about the
 /// completed stages using the Device Status Field.

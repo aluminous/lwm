@@ -5,16 +5,21 @@
 use std::cmp;
 use std::collections::VecDeque;
 use std::fmt::{self, Display};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::fs::File;
 use std::io::{self, Read, Write};
-use std::mem::{size_of, MaybeUninit};
+use std::mem::{MaybeUninit, size_of};
 use std::ops::Deref;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::os::fd::AsRawFd;
 use std::ptr::copy_nonoverlapping;
 use std::result;
 
 use crate::virtio::queue::DescriptorChain;
 use vm_memory::{
-    Address, ByteValued, Bytes, GuestAddress, GuestMemory, GuestMemoryError, GuestMemoryMmap,
-    GuestMemoryRegion, Le16, Le32, Le64, VolatileMemory, VolatileMemoryError, VolatileSlice,
+    Address, ByteValued, Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryError,
+    GuestMemoryMmap, GuestMemoryRegion, Le16, Le32, Le64, VolatileMemory, VolatileMemoryError,
+    VolatileSlice,
 };
 
 use super::file_traits::{FileReadWriteAtVolatile, FileReadWriteVolatile};
@@ -156,7 +161,7 @@ impl<'a> DescriptorChainConsumer<'a> {
                 // its `size` value in the call to `position` above.
                 let front = other.pop_front().expect("empty VecDeque after split");
                 self.buffers
-                    .push_back(front.offset(rem).map_err(Error::VolatileMemoryError)?);
+                    .push_back(front.subslice(0, rem).map_err(Error::VolatileMemoryError)?);
                 other.push_front(front.offset(rem).map_err(Error::VolatileMemoryError)?);
             }
 
@@ -265,6 +270,74 @@ impl<'a> Reader<'a> {
             .consume(count, |bufs| dst.write_vectored_at_volatile(bufs, off))
     }
 
+    /// Like `read_to_at`, but appends to the end of `dst`.
+    #[cfg(target_os = "linux")]
+    pub fn append_to(&mut self, dst: &File, count: usize) -> io::Result<usize> {
+        self.buffer.consume(count, |bufs| {
+            let iovecs: Vec<libc::iovec> = bufs
+                .iter()
+                .map(|s| libc::iovec {
+                    iov_base: s.ptr_guard_mut().as_ptr().cast(),
+                    iov_len: s.len(),
+                })
+                .collect();
+
+            // SAFETY: the kernel only accesses the bytes inside the buffers.
+            let ret = unsafe {
+                libc::pwritev2(
+                    dst.as_raw_fd(),
+                    iovecs.as_ptr(),
+                    iovecs.len() as libc::c_int,
+                    0,
+                    libc::RWF_APPEND,
+                )
+            };
+            if ret < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(ret as usize)
+            }
+        })
+    }
+
+    /// Like `read_to_at`, but appends to the end of `dst`.
+    ///
+    /// Enables `O_APPEND` on `dst` so `writev` appends atomically. Positioned
+    /// writes on macOS still honor their offsets.
+    #[cfg(target_os = "macos")]
+    pub fn append_to(&mut self, dst: &File, count: usize) -> io::Result<usize> {
+        self.buffer.consume(count, |bufs| {
+            let fd = dst.as_raw_fd();
+            // A guest can enable O_APPEND after the host opened the file.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            if flags < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if flags & libc::O_APPEND == 0
+                && unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_APPEND) } < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+
+            let iovecs: Vec<libc::iovec> = bufs
+                .iter()
+                .map(|s| libc::iovec {
+                    iov_base: s.ptr_guard_mut().as_ptr().cast(),
+                    iov_len: s.len(),
+                })
+                .collect();
+
+            // Safe because only bytes inside the buffers are accessed and the kernel is
+            // expected to handle arbitrary memory for I/O.
+            let ret = unsafe { libc::writev(fd, iovecs.as_ptr(), iovecs.len() as libc::c_int) };
+            if ret < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(ret as usize)
+            }
+        })
+    }
+
     pub fn read_exact_to<F: FileReadWriteVolatile>(
         &mut self,
         mut dst: F,
@@ -276,7 +349,7 @@ impl<'a> Reader<'a> {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "failed to fill whole buffer",
-                    ))
+                    ));
                 }
                 Ok(n) => count -= n,
                 Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -342,26 +415,36 @@ pub struct Writer<'a> {
 impl<'a> Writer<'a> {
     /// Construct a new Writer wrapper over `desc_chain`.
     pub fn new(mem: &'a GuestMemoryMmap, chain: DescriptorChain<'a>) -> Result<Writer<'a>> {
+        Self::from_guest_buffers(
+            mem,
+            chain
+                .into_iter()
+                .writable()
+                .map(|desc| (desc.addr, desc.len)),
+        )
+    }
+
+    /// Construct a Writer from guest memory buffers previously captured from a descriptor chain.
+    pub(crate) fn from_guest_buffers(
+        mem: &'a GuestMemoryMmap,
+        buffers: impl IntoIterator<Item = (GuestAddress, u32)>,
+    ) -> Result<Writer<'a>> {
         let mut total_len: usize = 0;
-        let buffers = chain
+        let buffers = buffers
             .into_iter()
-            .writable()
-            .map(|desc| {
+            .map(|(addr, len)| {
                 // Verify that summing the descriptor sizes does not overflow.
                 // This can happen if a driver tricks a device into writing more data than
                 // fits in a `usize`.
                 total_len = total_len
-                    .checked_add(desc.len as usize)
+                    .checked_add(len as usize)
                     .ok_or(Error::DescriptorChainOverflow)?;
 
-                let region = mem.find_region(desc.addr).ok_or(Error::FindMemoryRegion)?;
-                let offset = desc
-                    .addr
-                    .checked_sub(region.start_addr().raw_value())
-                    .unwrap();
+                let region = mem.find_region(addr).ok_or(Error::FindMemoryRegion)?;
+                let offset = addr.checked_sub(region.start_addr().raw_value()).unwrap();
                 region
                     .deref()
-                    .get_slice(offset.raw_value() as usize, desc.len as usize)
+                    .get_slice(offset.raw_value() as usize, len as usize)
                     .map_err(Error::VolatileMemoryError)
             })
             .collect::<Result<VecDeque<VolatileSlice<'a>>>>()?;
@@ -423,7 +506,7 @@ impl<'a> Writer<'a> {
                     return Err(io::Error::new(
                         io::ErrorKind::WriteZero,
                         "failed to write whole buffer",
-                    ))
+                    ));
                 }
                 Ok(n) => count -= n,
                 Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -456,10 +539,7 @@ impl io::Write for Writer<'_> {
             for vs in bufs {
                 let copy_len = cmp::min(rem.len(), vs.len());
 
-                // Safe because we have already verified that `vs` points to valid memory.
-                unsafe {
-                    copy_nonoverlapping(rem.as_ptr(), vs.ptr_guard_mut().as_ptr(), copy_len);
-                }
+                vs.copy_from(&rem[..copy_len]);
                 rem = &rem[copy_len..];
                 total += copy_len;
             }
@@ -565,7 +645,7 @@ mod tests {
         assert_eq!(reader.bytes_read(), 0);
 
         let mut buffer = [0_u8; 64];
-        if let Err(_) = reader.read_exact(&mut buffer) {
+        if reader.read_exact(&mut buffer).is_err() {
             panic!("read_exact should not fail here");
         }
 
@@ -605,21 +685,61 @@ mod tests {
         assert_eq!(writer.available_bytes(), 106);
         assert_eq!(writer.bytes_written(), 0);
 
-        let mut buffer = [0_u8; 64];
-        if let Err(_) = writer.write_all(&mut buffer) {
+        let buffer = [0_u8; 64];
+        if writer.write_all(&buffer).is_err() {
             panic!("write_all should not fail here");
         }
 
         assert_eq!(writer.available_bytes(), 42);
         assert_eq!(writer.bytes_written(), 64);
 
-        match writer.write(&mut buffer) {
+        match writer.write(&buffer) {
             Err(_) => panic!("write should not fail here"),
             Ok(length) => assert_eq!(length, 42),
         }
 
         assert_eq!(writer.available_bytes(), 0);
         assert_eq!(writer.bytes_written(), 106);
+    }
+
+    #[test]
+    fn writer_from_guest_buffers_preserves_descriptor_order() {
+        use DescriptorType::*;
+
+        let memory_start_addr = GuestAddress(0x0);
+        let memory = GuestMemoryMmap::from_ranges(&[(memory_start_addr, 0x10000)]).unwrap();
+        let chain = create_descriptor_chain(
+            &memory,
+            GuestAddress(0x0),
+            GuestAddress(0x100),
+            vec![(Readable, 8), (Writable, 4), (Writable, 1)],
+            0,
+        )
+        .expect("create_descriptor_chain failed");
+        let buffers: Vec<_> = chain
+            .into_iter()
+            .writable()
+            .map(|desc| (desc.addr, desc.len))
+            .collect();
+
+        {
+            let mut writer = Writer::from_guest_buffers(&memory, buffers.iter().copied())
+                .expect("failed to create Writer from guest buffers");
+            writer
+                .write_all(&[0x11, 0x22, 0x33, 0x44, 0x55])
+                .expect("failed to write guest buffers");
+        }
+
+        let mut first = [0; 4];
+        let mut second = [0; 1];
+        memory
+            .read_slice(&mut first, GuestAddress(0x108))
+            .expect("failed to read first guest buffer");
+        memory
+            .read_slice(&mut second, GuestAddress(0x10c))
+            .expect("failed to read second guest buffer");
+        assert_eq!(first, [0x11, 0x22, 0x33, 0x44]);
+        assert_eq!(second, [0x55]);
     }
 
     #[test]
@@ -739,7 +859,7 @@ mod tests {
         )
         .expect("create_descriptor_chain failed");
         let mut writer = Writer::new(&memory, chain_writer).expect("failed to create Writer");
-        if let Err(_) = writer.write_obj(secret) {
+        if writer.write_obj(secret).is_err() {
             panic!("write_obj should not fail here");
         }
 
@@ -777,8 +897,7 @@ mod tests {
 
         let mut reader = Reader::new(&memory, chain).expect("failed to create Reader");
 
-        let mut buf = Vec::with_capacity(1024);
-        buf.resize(1024, 0);
+        let mut buf = vec![0; 1024];
 
         assert_eq!(
             reader
@@ -929,7 +1048,7 @@ mod tests {
         .expect("create_descriptor_chain failed");
         let mut reader = Reader::new(&memory, chain).expect("failed to create Reader");
 
-        if let Ok(_) = reader.split_at(256) {
+        if reader.split_at(256).is_ok() {
             panic!("successfully split Reader with out of bounds offset");
         }
     }

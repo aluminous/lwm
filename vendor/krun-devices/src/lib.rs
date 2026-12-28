@@ -14,12 +14,16 @@ use std::fmt;
 use std::io;
 
 mod bus;
+pub mod display;
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 pub mod fdt;
 pub mod legacy;
+pub mod pci;
 pub mod virtio;
+#[cfg(windows)]
+pub mod windows_console;
 
-pub use self::bus::{Bus, BusDevice, Error as BusError};
+pub use self::bus::{Bus, BusDevice, BusWriteAction, Error as BusError};
 
 #[derive(Debug)]
 pub enum Error {
@@ -56,3 +60,16 @@ impl fmt::Display for DeviceType {
         write!(f, "{self:?}")
     }
 }
+
+#[cfg(all(feature = "ffi", feature = "gpu", target_os = "linux"))]
+#[ffier::reexport]
+pub use self::virtio::CrossDomainChannel;
+#[cfg(all(feature = "ffi", not(feature = "tee")))]
+#[ffier::reexport]
+pub use self::virtio::balloon::FreePageReportingMode;
+#[cfg(feature = "ffi")]
+#[ffier::reexport]
+pub use self::virtio::block::{DiskFormat, SyncMode};
+#[cfg(all(feature = "ffi", not(any(feature = "tee", feature = "aws-nitro"))))]
+#[ffier::reexport]
+pub use self::virtio::fs::{CachePolicy, PermissionSemantics};

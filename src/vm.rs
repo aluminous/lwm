@@ -7,8 +7,12 @@ use crate::guest;
 use crate::image::Image;
 use anyhow::{anyhow, bail, Context, Result};
 use log::{info, warn};
-use std::ffi::CString;
-use std::os::unix::ffi::OsStrExt;
+use krun::{
+    BalloonDevice, BlockDevice, ConsoleDevice, DeviceManager, DiskFormat, FreePageReportingMode, FsDevice,
+    MmioDeviceManager, NetDevice, NetFlags, Payload, PermissionSemantics, RngDevice, TermSize, TsiFlags, VmmBuilder,
+    VsockDevice,
+};
+use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -25,10 +29,8 @@ const NET_FEATURES: u32 = NET_FEATURE_CSUM
     | NET_FEATURE_GUEST_UFO
     | NET_FEATURE_HOST_TSO4
     | NET_FEATURE_HOST_UFO;
-const NET_FLAG_VFKIT: u32 = 1 << 0;
-const FS_SEMANTICS_SIMPLIFIED: u32 = 1;
-const DISK_FORMAT_RAW: u32 = 0;
-const KRUN_LOG_OPTION_NO_ENV: u32 = 1;
+/// The guest's vsock context id.
+const GUEST_CID: u64 = 3;
 
 pub const PORT_EXEC: u32 = 1024;
 pub const PORT_SHELL: u32 = 1025;
@@ -62,15 +64,39 @@ fn watch_gvproxy(gvproxy: i32) -> Result<()> {
     }
 }
 
-fn cstr(p: &Path) -> Result<CString> {
-    Ok(CString::new(p.as_os_str().as_bytes())?)
+/// Log to lwm.log; `level` is 0 (off) to 5 (trace). libkrun logs through the same logger.
+fn init_log(m: &Machine, level: u32) -> Result<()> {
+    let log = std::fs::OpenOptions::new().append(true).create(true).open(m.log_file())?;
+    let level = match level {
+        0 => log::LevelFilter::Off,
+        1 => log::LevelFilter::Error,
+        2 => log::LevelFilter::Warn,
+        3 => log::LevelFilter::Info,
+        4 => log::LevelFilter::Debug,
+        _ => log::LevelFilter::Trace,
+    };
+    env_logger::Builder::new()
+        .filter_level(level)
+        .format_timestamp_micros()
+        .target(env_logger::Target::Pipe(Box::new(log)))
+        .try_init()
+        .context("starting the log")
 }
 
-fn check(ret: i32, what: &str) -> Result<()> {
-    if ret < 0 {
-        bail!("libkrun: {what} failed ({})", std::io::Error::from_raw_os_error(-ret));
+/// A host directory shared over virtio-fs, with a DAX window of `dax_mib` (0 for none).
+fn share(tag: &str, host: &Path, read_only: bool, dax_mib: u64) -> Result<FsDevice<'static>> {
+    let mut fs = if read_only { FsDevice::new_read_only(tag, host)? } else { FsDevice::new(tag, host)? };
+    fs.set_permission_semantics(PermissionSemantics::LinuxSimplified)?;
+    if dax_mib > 0 {
+        fs.set_dax_window_size(dax_mib << 20);
     }
-    Ok(())
+    Ok(fs)
+}
+
+fn disk(id: &str, path: &Path, read_only: bool) -> Result<BlockDevice> {
+    let mut d = BlockDevice::new(id, path, DiskFormat::Raw)?;
+    d.set_read_only(read_only);
+    Ok(d)
 }
 
 pub fn find_gvproxy(cfg: &Config) -> Result<PathBuf> {
@@ -218,65 +244,57 @@ pub fn run(m: &Machine) -> Result<()> {
     }
     start_gvproxy(m, &cfg)?;
 
-    let log = std::fs::OpenOptions::new().append(true).create(true).open(m.log_file())?;
-    use std::os::fd::AsRawFd;
-    check(unsafe { krun::krun_init_log(log.as_raw_fd(), cfg.log_level, 0, KRUN_LOG_OPTION_NO_ENV) }, "init_log")?;
-    std::mem::forget(log);
+    init_log(m, cfg.log_level)?;
 
-    let ctx = krun::krun_create_ctx();
-    check(ctx, "create_ctx")?;
-    let ctx = ctx as u32;
-    check(krun::krun_set_vm_config(ctx, cfg.cpus, cfg.memory_mib), "set_vm_config")?;
+    let cmdline = format!("{} lwm.image={}", img.meta.cmdline, cfg.image_id);
+    let payload = Payload::load_external(&img.kernel(), img.kernel_format()?, Some(&img.initrd()), &cmdline)?;
 
-    let cmdline = CString::new(format!("{} lwm.image={}", img.meta.cmdline, cfg.image_id))?;
-    let (kernel, initrd) = (cstr(&img.kernel())?, cstr(&img.initrd())?);
-    check(
-        unsafe { krun::krun_set_kernel(ctx, kernel.as_ptr(), img.kernel_format()?, initrd.as_ptr(), cmdline.as_ptr()) },
-        "set_kernel",
-    )?;
+    // The guest console goes to a new file: wait_ready must not see "lwm: up" from the previous boot
+    let _ = std::fs::remove_file(m.console_log());
+    let console_log = std::fs::File::create(m.console_log())?;
 
-    // vda: the shared read-only root; vdb: this machine's data disk
-    let (root, data) = (cstr(&img.root())?, cstr(&m.data_disk())?);
-    check(unsafe { krun::krun_add_disk2(ctx, c"root".as_ptr(), root.as_ptr(), DISK_FORMAT_RAW, true) }, "add root disk")?;
-    check(unsafe { krun::krun_add_disk2(ctx, c"data".as_ptr(), data.as_ptr(), DISK_FORMAT_RAW, false) }, "add data disk")?;
+    // The guest names disks (vda, vdb) by the order they're added in.
+    let mut devices = MmioDeviceManager::new();
+    let mut balloon = BalloonDevice::new()?;
+    balloon.set_free_page_reporting_mode(if cfg.memory.free_page_reporting == "replace" {
+        FreePageReportingMode::Replace
+    } else {
+        FreePageReportingMode::Default
+    });
+    devices.add(balloon);
+    devices.add(RngDevice::new()?);
 
-    let net = cstr(&m.sock("gvproxy-net.sock"))?;
-    let mac: [u8; 6] = [0x5a, 0x94, 0xef, 0xe4, 0x0c, 0xef];
-    check(
-        unsafe { krun::krun_add_net_unixgram(ctx, net.as_ptr(), -1, mac.as_ptr(), NET_FEATURES, NET_FLAG_VFKIT) },
-        "add net",
-    )?;
+    let mut console = ConsoleDevice::builder();
+    console.add_inout_port("", None, Some(console_log.as_fd()), Some(&TermSize { cols: 0, rows: 0 }))?;
+    devices.add(console.build()?);
 
-    let gcfg = cstr(&m.guest_config_dir())?;
-    check(
-        unsafe { krun::krun_add_virtiofs4(ctx, c"lwm-config".as_ptr(), gcfg.as_ptr(), 0, true, FS_SEMANTICS_SIMPLIFIED) },
-        "add config share",
-    )?;
+    devices.add(share("lwm-config", &m.guest_config_dir(), true, 0).context("config share")?);
     for (i, mnt) in cfg.mounts.iter().enumerate() {
-        if !Path::new(&mnt.host).is_dir() {
+        let host = Path::new(&mnt.host);
+        if !host.is_dir() {
             warn!("mount {} does not exist; skipping", mnt.host);
             continue;
         }
-        let tag = CString::new(format!("m{i}"))?;
-        let path = CString::new(mnt.host.as_bytes())?;
-        check(
-            unsafe {
-                krun::krun_add_virtiofs4(ctx, tag.as_ptr(), path.as_ptr(), cfg.dax_mib << 20, mnt.read_only, FS_SEMANTICS_SIMPLIFIED)
-            },
-            "add mount",
-        )?;
+        devices.add(share(&format!("m{i}"), host, mnt.read_only, cfg.dax_mib).with_context(|| format!("mount {}", mnt.host))?);
     }
 
+    // vda: the shared read-only root; vdb: this machine's data disk
+    devices.add(disk("root", &img.root(), true)?);
+    devices.add(disk("data", &m.data_disk(), false)?);
+
+    let mut vsock = VsockDevice::new(GUEST_CID, TsiFlags::empty())?;
     for (port, name) in [(PORT_EXEC, "exec.sock"), (PORT_SHELL, "shell.sock"), (PORT_ENGINE, "docker.sock")] {
-        let p = cstr(&m.sock(name))?;
         // listen = true: libkrun listens on the host socket and connects to the guest port
-        check(unsafe { krun::krun_add_vsock_port2(ctx, port, p.as_ptr(), true) }, "add vsock port")?;
+        vsock.add_unix_port(port, &m.sock(name), true);
     }
-    let console = cstr(&m.console_log())?;
-    let _ = std::fs::remove_file(m.console_log());
-    check(unsafe { krun::krun_set_console_output(ctx, console.as_ptr()) }, "set console")?;
-    let fpr = if cfg.memory.free_page_reporting == "replace" { 1 } else { 0 };
-    check(krun::krun_set_balloon_free_page_reporting_mode(ctx, fpr), "set free page reporting")?;
+    devices.add(vsock);
+
+    let mac: [u8; 6] = [0x5a, 0x94, 0xef, 0xe4, 0x0c, 0xef];
+    devices.add(NetDevice::new_unixgram_path("eth0", &m.sock("gvproxy-net.sock"), mac, NET_FEATURES, NetFlags::VFKIT)?);
+
+    let mut vm = VmmBuilder::new();
+    vm.vcpus(cfg.cpus)?.ram_mib(cfg.memory_mib)?.payload(payload).devices(devices);
+    let vm = vm.build().context("creating the VM")?;
 
     let exec_sock = m.sock("exec.sock");
     std::thread::spawn({
@@ -309,6 +327,9 @@ pub fn run(m: &Machine) -> Result<()> {
 
     std::fs::write(m.pid_file(), std::process::id().to_string())?;
     info!("starting VM: {} vCPUs, {} MiB, image {}", cfg.cpus, cfg.memory_mib, img.meta.version);
-    check(krun::krun_start_enter(ctx), "start_enter")?;
-    Ok(())
+    // only returns if the VM can't start
+    match vm.run_and_exit() {
+        Err(e) => Err(e).context("running the VM"),
+        Ok(never) => never,
+    }
 }

@@ -10,9 +10,9 @@
 # See Cargo.toml.orig for the original contents.
 
 [package]
-edition = "2021"
+edition = "2024"
 name = "krun-devices"
-version = "0.1.0-1.19.8"
+version = "0.1.0-2.0.0"
 authors = ["The libkrun Authors"]
 build = false
 autolib = false
@@ -23,7 +23,8 @@ autobenches = false
 description = "Virtual device emulation for libkrun"
 readme = false
 license = "Apache-2.0"
-repository = "https://github.com/containers/libkrun"
+repository = "https://github.com/libkrun/libkrun"
+resolver = "2"
 
 [features]
 amd-sev = [
@@ -32,39 +33,46 @@ amd-sev = [
 ]
 aws-nitro = []
 blk = []
-efi = [
-    "blk",
-    "net",
-]
+ffi = ["dep:ffier"]
 gpu = [
     "rutabaga_gfx",
     "thiserror",
     "zerocopy",
     "krun_display",
 ]
+gpu-gfxstream = [
+    "gpu",
+    "rutabaga_gfx/gfxstream",
+]
+gpu-virglrenderer = [
+    "gpu",
+    "rutabaga_gfx/virgl_renderer",
+]
 input = [
     "zerocopy",
     "krun_input",
 ]
 net = []
-snd = [
-    "pw",
-    "thiserror",
-]
 tdx = [
     "blk",
     "tee",
 ]
 tee = []
 test_utils = []
-virgl_resource_map2 = []
+timesync = []
+tsi-fault-injection = []
+vhost-user = [
+    "vhost",
+    "vmm-sys-util",
+    "krun_display",
+]
 
 [lib]
 name = "krun_devices"
 path = "src/lib.rs"
 
 [dependencies.arch]
-version = "=0.1.0-1.19.8"
+version = "=0.1.0-2.0.0"
 package = "krun-arch"
 
 [dependencies.bitflags]
@@ -73,19 +81,25 @@ version = "1.2.0"
 [dependencies.crossbeam-channel]
 version = ">=0.5.15"
 
+[dependencies.ffier]
+version = "0.4.1"
+optional = true
+
 [dependencies.imago]
 version = "0.2.6"
-features = ["sync-wrappers"]
+features = [
+    "sync",
+    "vm-memory",
+]
+default-features = false
 
 [dependencies.krun_display]
-version = "0.1.0"
-features = ["bindgen_clang_runtime"]
+version = "=0.2.0-2.0.0"
 optional = true
 package = "krun-display"
 
 [dependencies.krun_input]
-version = "0.1.0"
-features = ["bindgen_clang_runtime"]
+version = "=0.2.0-2.0.0"
 optional = true
 package = "krun-input"
 
@@ -98,56 +112,44 @@ version = "0.8"
 [dependencies.log]
 version = "0.4.0"
 
-[dependencies.nix]
-version = "0.30.1"
-features = [
-    "ioctl",
-    "net",
-    "poll",
-    "socket",
-    "fs",
-]
-
 [dependencies.polly]
-version = "=0.1.0-1.19.8"
+version = "=0.1.0-2.0.0"
 package = "krun-polly"
 
-[dependencies.pw]
-version = "0.9.2"
-optional = true
-package = "pipewire"
-
 [dependencies.rand]
-version = "0.9.2"
+version = "0.10.2"
 
 [dependencies.rutabaga_gfx]
-version = "=0.1.0-1.19.8"
-features = [
-    "virgl_renderer",
-    "virgl_renderer_next",
-]
+version = "0.1.90"
 optional = true
-package = "krun-rutabaga-gfx"
 
 [dependencies.thiserror]
 version = "2.0"
 optional = true
 
 [dependencies.utils]
-version = "=0.1.0-1.19.8"
+version = "=0.1.0-2.0.0"
 package = "krun-utils"
+
+[dependencies.vhost]
+version = "0.17"
+features = ["vhost-user-frontend"]
+optional = true
 
 [dependencies.virtio-bindings]
 version = "0.2.0"
 
-[dependencies.vm-memory]
-version = "=0.17.1"
-features = ["backend-mmap"]
+[dependencies.vmm-sys-util]
+version = "0.15"
+optional = true
 
 [dependencies.zerocopy]
 version = "0.8.26"
 features = ["derive"]
 optional = true
+
+[dev-dependencies.tempfile]
+version = "3.27"
 
 [target.'cfg(any(target_arch = "aarch64", target_arch = "riscv64"))'.dependencies.vm-fdt]
 version = ">= 0.2.0"
@@ -156,21 +158,63 @@ version = ">= 0.2.0"
 version = "0.5.5"
 
 [target.'cfg(target_os = "linux")'.dependencies.kvm-bindings]
-version = "0.12"
+version = "0.14.1"
 features = ["fam-wrappers"]
 
 [target.'cfg(target_os = "linux")'.dependencies.kvm-ioctls]
-version = "0.22"
+version = "0.25"
 
-[target.'cfg(target_os = "linux")'.dependencies.rutabaga_gfx]
-version = "=0.1.0-1.19.8"
-features = ["x"]
-optional = true
-package = "krun-rutabaga-gfx"
+[target.'cfg(target_os = "linux")'.dependencies.vmm-sys-util]
+version = "0.15"
 
 [target.'cfg(target_os = "macos")'.dependencies.hvf]
-version = "=0.1.0-1.19.8"
+version = "=0.1.0-2.0.0"
 package = "krun-hvf"
 
 [target.'cfg(target_os = "macos")'.dependencies.lru]
 version = ">=0.9"
+
+[target.'cfg(target_os = "windows")'.dependencies.vm-memory]
+version = "0.18"
+features = ["backend-mmap"]
+default-features = false
+
+[target.'cfg(target_os = "windows")'.dependencies.whp]
+version = "=0.1.0-2.0.0"
+package = "krun-whp"
+
+[target.'cfg(target_os = "windows")'.dependencies.windows-sys]
+version = "0.61.2"
+features = [
+    "Win32_Foundation",
+    "Win32_Networking_WinSock",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_Memory",
+    "Win32_System_Pipes",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
+]
+
+[target."cfg(unix)".dependencies.nix]
+version = "0.30.1"
+features = [
+    "ioctl",
+    "net",
+    "poll",
+    "socket",
+    "fs",
+    "uio",
+]
+
+[target."cfg(unix)".dependencies.vm-memory]
+version = "0.18"
+features = [
+    "backend-mmap",
+    "rawfd",
+]
+default-features = false

@@ -5,12 +5,15 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the THIRD-PARTY file.
 
+#[cfg(unix)]
 use std::os::unix::io::AsRawFd;
+#[cfg(windows)]
+use utils::windows::AsRawFd;
 
 use polly::event_manager::{EventManager, Subscriber};
 use utils::epoll::{EpollEvent, EventSet};
 
-use super::device::{Vsock, EVQ_INDEX, RXQ_INDEX, TXQ_INDEX};
+use super::device::{EVQ_INDEX, RXQ_INDEX, TXQ_INDEX, Vsock};
 use crate::virtio::VirtioDevice;
 
 impl Vsock {
@@ -28,6 +31,9 @@ impl Vsock {
             error!("Failed to get vsock rx queue event: {e:?}");
         } else {
             raise_irq |= self.process_stream_rx();
+            // The muxer thread may have paused proxies that ran out of RX
+            // buffers; the kick announces that the guest posted new ones.
+            self.muxer.notify_rx_available();
         }
         raise_irq
     }

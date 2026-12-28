@@ -1,19 +1,20 @@
 use std::io::Write;
-use std::os::fd::RawFd;
+use std::mem::size_of;
+use std::sync::Arc;
 
 #[cfg(target_os = "macos")]
 use crossbeam_channel::Sender;
-use vm_memory::{ByteValued, GuestMemoryMmap};
+use vm_memory::{ByteValued, GuestMemoryMmap, GuestRegionMmap};
 
 use super::super::{
-    fs::ExportTable, ActivateError, ActivateResult, DeviceQueue, DeviceState, QueueConfig,
-    VirtioDevice, VirtioShmRegion,
+    ActivateError, ActivateResult, DeviceQueue, DeviceShm, DeviceState, QueueConfig, VirtioDevice,
+    VirtioShmRegion, fs::ExportTable,
 };
 use super::defs;
 use super::defs::uapi;
 use super::defs::uapi::virtio_gpu_config;
+use super::virtio_gpu::GpuBackendConfig;
 use super::worker::Worker;
-use crate::virtio::display::DisplayInfo;
 use crate::virtio::InterruptTransport;
 use krun_display::DisplayBackend;
 #[cfg(target_os = "macos")]
@@ -32,41 +33,41 @@ const QUEUE_SIZE: u16 = 256;
 static QUEUE_CONFIG: [QueueConfig; defs::NUM_QUEUES] =
     [QueueConfig::new(QUEUE_SIZE); defs::NUM_QUEUES];
 
-pub struct Gpu {
+/// A virtio GPU device. Its worker creates and owns the display context.
+pub struct Gpu<F> {
     pub(crate) avail_features: u64,
     pub(crate) acked_features: u64,
     pub(crate) device_state: DeviceState,
-    shm_region: Option<VirtioShmRegion>,
-    virgl_flags: u32,
-    render_server_fd: Option<RawFd>,
+    shm_region: Option<DeviceShm>,
+    num_capsets: u32,
+    backend_config: Option<GpuBackendConfig>,
     #[cfg(target_os = "macos")]
     map_sender: Sender<WorkerMessage>,
     export_table: Option<ExportTable>,
-    displays: Box<[DisplayInfo]>,
-    display_backend: DisplayBackend<'static>,
+    num_scanouts: u32,
+    display_backend: Option<F>,
     blob_alignment: u32,
 }
 
-impl Gpu {
+impl<F: DisplayBackend + 'static> Gpu<F> {
     pub fn new(
-        virgl_flags: u32,
-        render_server_fd: Option<RawFd>,
-        displays: Box<[DisplayInfo]>,
-        display_backend: DisplayBackend<'static>,
+        backend_config: GpuBackendConfig,
+        num_scanouts: u32,
+        display_backend: F,
         #[cfg(target_os = "macos")] map_sender: Sender<WorkerMessage>,
-    ) -> super::Result<Gpu> {
+    ) -> super::Result<Self> {
         Ok(Gpu {
             avail_features: AVAIL_FEATURES,
             acked_features: 0,
             device_state: DeviceState::Inactive,
             shm_region: None,
-            virgl_flags,
-            render_server_fd,
+            num_capsets: backend_config.capset_mask.count_ones(),
+            backend_config: Some(backend_config),
             #[cfg(target_os = "macos")]
             map_sender,
             export_table: None,
-            displays,
-            display_backend,
+            num_scanouts,
+            display_backend: Some(display_backend),
             // Blobs are mapped into the guest in host pages, which can be
             // larger than the guest's (16 KiB on Apple silicon).
             blob_alignment: unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u32,
@@ -77,9 +78,15 @@ impl Gpu {
         defs::GPU_DEV_ID
     }
 
+    /// Configure an externally owned SHM window. The caller must keep the
+    /// mapping alive while the device and its worker can access it.
     pub fn set_shm_region(&mut self, shm_region: VirtioShmRegion) {
         debug!("virtio_gpu: set_shm_region");
-        self.shm_region = Some(shm_region);
+        self.shm_region = Some(shm_region.into());
+    }
+
+    pub fn set_shm_mapping(&mut self, mapping: Arc<GuestRegionMmap>) {
+        self.shm_region = Some(mapping.into());
     }
 
     pub fn set_export_table(&mut self, export_table: ExportTable) {
@@ -142,7 +149,7 @@ impl Gpu {
     */
 }
 
-impl VirtioDevice for Gpu {
+impl<F: DisplayBackend + 'static> VirtioDevice for Gpu<F> {
     fn avail_features(&self) -> u64 {
         self.avail_features
     }
@@ -167,12 +174,16 @@ impl VirtioDevice for Gpu {
         &QUEUE_CONFIG
     }
 
+    fn config_len(&self) -> Option<u32> {
+        Some(size_of::<virtio_gpu_config>() as u32)
+    }
+
     fn read_config(&self, offset: u64, mut data: &mut [u8]) {
         let config = virtio_gpu_config {
             events_read: 0,
             events_clear: 0,
-            num_scanouts: self.displays.len() as u32,
-            num_capsets: 5,
+            num_scanouts: self.num_scanouts,
+            num_capsets: self.num_capsets,
             blob_alignment: self.blob_alignment,
         };
 
@@ -216,21 +227,26 @@ impl VirtioDevice for Gpu {
             None => panic!("virtio_gpu: missing SHM region"),
         };
 
+        let backend_config = self
+            .backend_config
+            .take()
+            .ok_or(ActivateError::BadActivate)?;
+
         // cursor queue not used by worker
         let worker = Worker::new(
             control_q,
             mem.clone(),
             interrupt.clone(),
             shm_region,
-            self.virgl_flags,
-            self.render_server_fd,
             #[cfg(target_os = "macos")]
             self.map_sender.clone(),
             self.export_table.take(),
-            self.displays.clone(),
-            self.display_backend,
+            self.num_scanouts,
+            self.display_backend
+                .take()
+                .ok_or(ActivateError::BadActivate)?,
         );
-        worker.run();
+        worker.run(backend_config);
 
         self.device_state = DeviceState::Activated(mem, interrupt);
 
@@ -243,7 +259,7 @@ impl VirtioDevice for Gpu {
 
     fn shm_region(&self) -> Option<&VirtioShmRegion> {
         debug!("virtio_gpu: GET_shm_region");
-        self.shm_region.as_ref()
+        self.shm_region.as_ref().map(|shm| &shm.region)
     }
 }
 
@@ -251,14 +267,13 @@ impl VirtioDevice for Gpu {
 mod tests {
     use super::*;
     use crate::display::NoopDisplayBackend;
-    use krun_display::IntoDisplayBackend;
 
     #[test]
     fn blob_alignment_offered() {
         let gpu = Gpu::new(
+            GpuBackendConfig::default(),
             0,
-            Box::new([]),
-            NoopDisplayBackend::into_display_backend(None),
+            NoopDisplayBackend,
             #[cfg(target_os = "macos")]
             crossbeam_channel::unbounded().0,
         )

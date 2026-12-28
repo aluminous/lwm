@@ -179,21 +179,12 @@ in `lwm.json`.
 
 ## libkrun
 
-lwm uses libkrun 1.19.8 from crates.io. Three fixes to its device crate are
+lwm uses libkrun 2.0.0 from crates.io. One change to its device crate is
 vendored in [`vendor/krun-devices`](vendor/krun-devices/LWM-PATCHES.md):
+`MADV_FREE_REUSABLE` for free page reports smaller than 2 MiB.
 
-1. DAX for read-only virtio-fs mappings on macOS.
-2. `MADV_FREE_REUSABLE` for free page reports smaller than 2 MiB.
-3. vsock half-close. Without it, `docker run`, `docker exec`, compose and kind
-   lose container output when the docker CLI half-closes its connection.
-
-Two more libkrun vsock behaviours shape the design and are worth fixing upstream:
-
-- Connecting to a vsock port before the guest listens on it can wedge the vsock
-  muxer, so lwm connects only after the guest reports it is up.
-- The muxer writes to host sockets with blocking `send()` on one shared thread,
-  so a host client that stops reading stalls every vsock connection. lwm's own
-  clients always drain their sockets.
+Connecting to a vsock port before the guest listens on it could wedge the vsock
+muxer in libkrun 1.x, so lwm connects only after the guest reports it is up.
 
 ## License
 

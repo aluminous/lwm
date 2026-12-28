@@ -12,8 +12,7 @@ use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::mem::size_of;
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use vm_memory::ByteValued;
 
@@ -29,6 +28,9 @@ use super::fuse::*;
 use super::{FsError as Error, Result};
 use crate::virtio::VirtioShmRegion;
 
+#[cfg(windows)]
+use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
+
 const MAX_BUFFER_SIZE: u32 = 1 << 20;
 const BUFFER_HEADER_SIZE: u32 = 0x1000;
 const DIRENT_PADDING: [u8; 8] = [0; 8];
@@ -38,6 +40,11 @@ struct ZCReader<'a>(Reader<'a>);
 impl ZeroCopyReader for ZCReader<'_> {
     fn read_to(&mut self, f: &File, count: usize, off: u64) -> io::Result<usize> {
         self.0.read_to_at(f, count, off)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn append_to(&mut self, f: &File, count: usize) -> io::Result<usize> {
+        self.0.append_to(f, count)
     }
 }
 
@@ -84,8 +91,7 @@ impl<F: FileSystem + Sync> Server<F> {
         mut r: Reader,
         w: Writer,
         allow_idmap: bool,
-        shm_region: &Option<VirtioShmRegion>,
-        exit_code: &Arc<AtomicI32>,
+        shm_region: Option<&VirtioShmRegion>,
         #[cfg(target_os = "macos")] map_sender: &Option<Sender<WorkerMessage>>,
     ) -> Result<usize> {
         let in_header: InHeader = r.read_obj().map_err(Error::DecodeMessage)?;
@@ -135,7 +141,7 @@ impl<F: FileSystem + Sync> Server<F> {
             x if x == Opcode::Interrupt as u32 => self.interrupt(in_header),
             x if x == Opcode::Bmap as u32 => self.bmap(in_header, r, w),
             x if x == Opcode::Destroy as u32 => self.destroy(),
-            x if x == Opcode::Ioctl as u32 => self.ioctl(in_header, r, w, exit_code),
+            x if x == Opcode::Ioctl as u32 => self.ioctl(in_header, r, w),
             x if x == Opcode::Poll as u32 => self.poll(in_header, r, w),
             x if x == Opcode::NotifyReply as u32 => self.notify_reply(in_header, r, w),
             x if x == Opcode::BatchForget as u32 => self.batch_forget(in_header, r, w),
@@ -145,8 +151,8 @@ impl<F: FileSystem + Sync> Server<F> {
             x if x == Opcode::Lseek as u32 => self.lseek(in_header, r, w),
             x if x == Opcode::CopyFileRange as u32 => self.copyfilerange(in_header, r, w),
             x if (x == Opcode::SetupMapping as u32) && shm_region.is_some() => {
-                let shm = shm_region.as_ref().unwrap();
-                #[cfg(target_os = "linux")]
+                let shm = shm_region.unwrap();
+                #[cfg(any(target_os = "linux", target_os = "windows"))]
                 let shm_base_addr = shm.host_addr;
                 #[cfg(target_os = "macos")]
                 let shm_base_addr = shm.guest_addr;
@@ -161,8 +167,8 @@ impl<F: FileSystem + Sync> Server<F> {
                 )
             }
             x if (x == Opcode::RemoveMapping as u32) && shm_region.is_some() => {
-                let shm = shm_region.as_ref().unwrap();
-                #[cfg(target_os = "linux")]
+                let shm = shm_region.unwrap();
+                #[cfg(any(target_os = "linux", target_os = "windows"))]
                 let shm_base_addr = shm.host_addr;
                 #[cfg(target_os = "macos")]
                 let shm_base_addr = shm.guest_addr;
@@ -908,14 +914,25 @@ impl<F: FileSystem + Sync> Server<F> {
             supported |= FsOptions::ALLOW_IDMAP;
         }
 
-        if cfg!(target_os = "macos") {
+        if cfg!(any(target_os = "macos", target_os = "windows")) {
             supported |= FsOptions::SECURITY_CTX;
         }
 
         let flags_64 = ((flags2 as u64) << 32) | (flags as u64);
         let capable = FsOptions::from_bits_truncate(flags_64);
 
-        let page_size: u32 = unsafe { libc::sysconf(libc::_SC_PAGESIZE).try_into().unwrap() };
+        let page_size: u32 = {
+            #[cfg(unix)]
+            unsafe {
+                libc::sysconf(libc::_SC_PAGESIZE).try_into().unwrap()
+            }
+            #[cfg(windows)]
+            unsafe {
+                let mut info: SYSTEM_INFO = std::mem::zeroed();
+                GetSystemInfo(&mut info);
+                info.dwPageSize
+            }
+        };
         let max_pages = ((MAX_BUFFER_SIZE - 1) / page_size) + 1;
 
         match self.fs.init(capable) {
@@ -1189,13 +1206,7 @@ impl<F: FileSystem + Sync> Server<F> {
         Ok(0)
     }
 
-    fn ioctl(
-        &self,
-        in_header: InHeader,
-        mut r: Reader,
-        w: Writer,
-        exit_code: &Arc<AtomicI32>,
-    ) -> Result<usize> {
+    fn ioctl(&self, in_header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
         let IoctlIn {
             fh,
             flags,
@@ -1214,7 +1225,6 @@ impl<F: FileSystem + Sync> Server<F> {
             arg,
             in_size,
             out_size,
-            exit_code,
         ) {
             Ok(data) => {
                 let out = IoctlOut {

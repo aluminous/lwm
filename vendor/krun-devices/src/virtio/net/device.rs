@@ -4,21 +4,27 @@
 // Portions Copyright 2017 The Chromium OS Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style license that can be
 // found in the THIRD-PARTY file.
+use crate::Error as DeviceError;
 use crate::virtio::net::Result;
 use crate::virtio::net::{NUM_QUEUES, QUEUE_CONFIG};
 use crate::virtio::queue::Error as QueueError;
 use crate::virtio::{
     ActivateError, ActivateResult, DeviceQueue, DeviceState, InterruptTransport, QueueConfig,
-    VirtioDevice, TYPE_NET,
+    TYPE_NET, VirtioDevice,
 };
-use crate::Error as DeviceError;
 
 use super::backend::{ReadError, WriteError};
 use super::worker::NetWorker;
 
+#[cfg(windows)]
+use super::unixstream::Unixstream;
 use std::cmp;
 use std::io::Write;
-use std::os::fd::RawFd;
+use std::mem::size_of;
+#[cfg(unix)]
+use std::os::fd::OwnedFd;
+#[cfg(windows)]
+use std::os::windows::io::{AsSocket, OwnedSocket};
 use std::path::PathBuf;
 use virtio_bindings::virtio_net::VIRTIO_NET_F_MAC;
 use virtio_bindings::virtio_ring::VIRTIO_RING_F_EVENT_IDX;
@@ -59,12 +65,19 @@ struct VirtioNetConfig {
 // Safe because it only has data and has no implicit padding.
 unsafe impl ByteValued for VirtioNetConfig {}
 
-#[derive(Clone)]
 pub enum VirtioNetBackend {
-    UnixstreamFd(RawFd),
+    #[cfg(unix)]
+    UnixstreamFd(OwnedFd),
+    #[cfg(windows)]
+    UnixstreamFd(OwnedSocket),
     UnixstreamPath(PathBuf),
-    UnixgramFd(RawFd),
-    UnixgramPath(PathBuf, bool),
+    /// The fd, and whether frames carry the virtio-net header.
+    #[cfg(unix)]
+    UnixgramFd(OwnedFd, bool),
+    /// The path, whether to send the vfkit magic, and whether frames carry the
+    /// virtio-net header.
+    #[cfg(unix)]
+    UnixgramPath(PathBuf, bool, bool),
     #[cfg(target_os = "linux")]
     Tap(String),
 }
@@ -79,6 +92,11 @@ pub struct Net {
     pub(crate) device_state: DeviceState,
 
     config: VirtioNetConfig,
+
+    #[cfg(windows)]
+    worker_socket: Option<OwnedSocket>,
+    #[cfg(windows)]
+    worker: Option<NetWorker>,
 }
 
 impl Net {
@@ -109,6 +127,10 @@ impl Net {
 
             device_state: DeviceState::Inactive,
             config,
+            #[cfg(windows)]
+            worker_socket: None,
+            #[cfg(windows)]
+            worker: None,
         })
     }
 
@@ -148,6 +170,10 @@ impl VirtioDevice for Net {
         &QUEUE_CONFIG
     }
 
+    fn config_len(&self) -> Option<u32> {
+        Some(size_of::<VirtioNetConfig>() as u32)
+    }
+
     fn read_config(&self, offset: u64, mut data: &mut [u8]) {
         let config_slice = self.config.as_slice();
         let config_len = config_slice.len() as u64;
@@ -181,30 +207,82 @@ impl VirtioDevice for Net {
             ActivateError::BadActivate
         })?;
 
-        match NetWorker::new(
-            rx_q,
-            tx_q,
-            interrupt.clone(),
-            mem.clone(),
-            self.acked_features,
-            self.cfg_backend.clone(),
-        ) {
-            Ok(worker) => {
-                worker.run();
-                self.device_state = DeviceState::Activated(mem, interrupt);
-                Ok(())
+        #[cfg(windows)]
+        {
+            if self.worker.is_some() {
+                error!("virtio-net worker already exists");
+                return Err(ActivateError::BadActivate);
             }
-            Err(err) => {
-                error!(
-                    "Error activating virtio-net ({}) backend: {err:?}",
-                    self.id()
-                );
-                Err(ActivateError::BadActivate)
+
+            let worker_socket = match &self.cfg_backend {
+                VirtioNetBackend::UnixstreamFd(fd) => fd.as_socket(),
+                VirtioNetBackend::UnixstreamPath(path) => {
+                    if self.worker_socket.is_none() {
+                        let stream = Unixstream::open(path.clone())
+                            .map_err(|_| ActivateError::BadActivate)?;
+                        self.worker_socket = Some(stream.fd);
+                    }
+                    self.worker_socket
+                        .as_ref()
+                        .expect("worker_socket is initialized")
+                        .as_socket()
+                }
+            };
+
+            let worker = NetWorker::start(
+                rx_q,
+                tx_q,
+                interrupt.clone(),
+                mem.clone(),
+                self.acked_features,
+                worker_socket,
+            )?;
+            self.worker = Some(worker);
+            self.device_state = DeviceState::Activated(mem, interrupt);
+            Ok(())
+        }
+
+        #[cfg(not(windows))]
+        {
+            match NetWorker::new(
+                rx_q,
+                tx_q,
+                interrupt.clone(),
+                mem.clone(),
+                self.acked_features,
+                &self.cfg_backend,
+            ) {
+                Ok(worker) => {
+                    worker.run();
+                    self.device_state = DeviceState::Activated(mem, interrupt);
+                    Ok(())
+                }
+                Err(err) => {
+                    error!(
+                        "Error activating virtio-net ({}) backend: {err:?}",
+                        self.id()
+                    );
+                    Err(ActivateError::BadActivate)
+                }
             }
         }
     }
 
     fn is_activated(&self) -> bool {
         self.device_state.is_activated()
+    }
+
+    fn reset(&mut self) -> bool {
+        #[cfg(windows)]
+        {
+            if let Some(worker) = self.worker.take() {
+                worker.stop();
+            }
+            self.acked_features = 0;
+            self.device_state = DeviceState::Inactive;
+            true
+        }
+        #[cfg(not(windows))]
+        false
     }
 }

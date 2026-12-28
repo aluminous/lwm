@@ -1,6 +1,6 @@
 use vm_memory::GuestMemoryMmap;
 
-use super::device::{coalesce, FreeRange};
+use super::device::{FreeRange, coalesce};
 
 /// Gives the pages of free page reports back to the host with madvise(MADV_DONTNEED).
 #[derive(Default)]

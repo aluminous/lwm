@@ -178,8 +178,8 @@ impl Forwarder {
 
     /// Runs forever: reconcile on every container event, reconnecting when the engine restarts.
     ///
-    /// The event stream is read on its own thread and never blocks: libkrun's vsock muxer
-    /// stalls *every* guest connection while one host socket isn't being read, so doing the
+    /// The event stream is read on its own thread and never blocks: libkrun 1.x's vsock muxer
+    /// stalled *every* guest connection while one host socket wasn't read, so doing the
     /// reconcile (which talks to the guest) inside the reader would deadlock.
     pub fn run(mut self) {
         let (tx, rx) = std::sync::mpsc::channel::<()>();

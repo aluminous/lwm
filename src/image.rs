@@ -47,13 +47,12 @@ impl Image {
     pub fn root(&self) -> PathBuf {
         self.dir.join("root.erofs")
     }
-    /// libkrun KRUN_KERNEL_FORMAT_* value.
-    pub fn kernel_format(&self) -> Result<u32> {
+    pub fn kernel_format(&self) -> Result<krun::KernelFormat> {
         Ok(match self.meta.kernel_format.as_str() {
-            "raw" => 0,
+            "raw" => krun::KernelFormat::Raw,
             // libkrun's arm64 "PE+gzip" loader decompresses from the first gzip header,
             // so a gzipped Image works as-is
-            "image-gz" | "pe-gz" => 2,
+            "image-gz" | "pe-gz" => krun::KernelFormat::PeGz,
             f => bail!("unsupported kernel format {f:?}"),
         })
     }

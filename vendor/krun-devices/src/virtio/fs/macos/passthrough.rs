@@ -2,29 +2,30 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use std::collections::btree_map;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::collections::btree_map;
 use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io;
-use std::mem::MaybeUninit;
-use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
+use std::mem::{MaybeUninit, offset_of, size_of};
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixListener;
-use std::path::Path;
-use std::ptr::null_mut;
-use std::str::FromStr;
+use std::path::{Path, PathBuf};
+use std::ptr::{from_mut, null_mut, read_unaligned};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
-use crossbeam_channel::{unbounded, Sender};
+use crossbeam_channel::{Sender, unbounded};
 use nix::errno::Errno;
 use utils::worker_message::WorkerMessage;
 
 use crate::virtio::fs::filesystem::SecContext;
 
-use super::super::super::linux_errno::{linux_error, LINUX_ERANGE};
+use super::super::super::linux_errno::{
+    LINUX_EACCES, LINUX_EPERM, LINUX_ERANGE, LINUX_EROFS, LINUX_ETXTBSY, linux_error,
+};
 use super::super::bindings;
 use super::super::filesystem::{
     Context, DirEntry, Entry, ExportTable, Extensions, FileSystem, FsOptions, GetxattrReply,
@@ -33,6 +34,7 @@ use super::super::filesystem::{
 use super::super::fuse;
 use super::super::inode_alloc::InodeAllocator;
 use super::super::multikey::MultikeyBTreeMap;
+pub use super::super::{CachePolicy, PermissionSemantics};
 
 const XATTR_KEY: &[u8] = b"user.containers.override_stat\0";
 const SECURITY_CAPABILITY: &[u8] = b"security.capability\0";
@@ -56,6 +58,9 @@ struct InodeData {
     dev: i32,
     refcount: AtomicU64,
     unlinked_fd: AtomicI64,
+    // Each guest process that maps a file keeps its own handle open, so the read-only handles of
+    // an inode share one host file instead of holding one descriptor each.
+    read_only_file: Mutex<Weak<RwLock<File>>>,
 }
 
 enum InodeHandle {
@@ -67,6 +72,64 @@ struct CachedDirEntry {
     ino: bindings::ino64_t,
     name: Box<[u8]>,
     type_: u8,
+    may_have_override: bool,
+}
+
+// Darwin packs the fields selected in attrlist at 4-byte alignment.
+#[repr(C, packed(4))]
+struct BulkDirEntry {
+    length: u32,
+    returned: libc::attribute_set_t,
+    name: libc::attrreference_t,
+    object_type: u32,
+    ino: u64,
+    data_length: libc::off_t,
+    flags: u64,
+}
+
+impl BulkDirEntry {
+    fn read(bytes: &[u8]) -> Option<(CachedDirEntry, &[u8])> {
+        bytes.get(..size_of::<Self>())?;
+        // The record contains only integers and may not be aligned as a Rust struct.
+        let record = unsafe { read_unaligned(bytes.as_ptr().cast::<Self>()) };
+        let (bytes, remaining) = bytes.split_at_checked(record.length as usize)?;
+        let required = libc::ATTR_CMN_NAME | libc::ATTR_CMN_OBJTYPE | libc::ATTR_CMN_FILEID;
+        if (record.returned.commonattr & required) != required {
+            return None;
+        }
+
+        let name_start =
+            offset_of!(Self, name).checked_add_signed(record.name.attr_dataoffset as isize)?;
+        let name_end = name_start.checked_add(record.name.attr_length as usize)?;
+        let name = CStr::from_bytes_until_nul(bytes.get(name_start..name_end)?).ok()?;
+        let type_ = match record.object_type {
+            1 => libc::DT_REG,  // VREG
+            2 => libc::DT_DIR,  // VDIR
+            3 => libc::DT_BLK,  // VBLK
+            4 => libc::DT_CHR,  // VCHR
+            5 => libc::DT_LNK,  // VLNK
+            6 => libc::DT_SOCK, // VSOCK
+            7 => libc::DT_FIFO, // VFIFO
+            _ => libc::DT_UNKNOWN,
+        };
+        // EF_NO_XATTRS is useful only when the filesystem actually returned the flags.
+        const EF_NO_XATTRS: u64 = 0x00000002;
+        let no_xattrs = (record.returned.forkattr & libc::ATTR_CMNEXT_EXT_FLAGS) != 0
+            && (record.flags & EF_NO_XATTRS) != 0;
+        let has_data =
+            (record.returned.fileattr & libc::ATTR_FILE_DATALENGTH) != 0 && record.data_length != 0;
+        let may_have_override =
+            matches!(type_, libc::DT_REG | libc::DT_UNKNOWN) && !no_xattrs && !has_data;
+        Some((
+            CachedDirEntry {
+                ino: record.ino,
+                name: name.to_bytes().into(),
+                type_,
+                may_have_override,
+            },
+            remaining,
+        ))
+    }
 }
 
 struct DirStream {
@@ -82,17 +145,86 @@ impl DirStream {
         }
     }
 
-    fn get_entry<'a>(&'a self, offset: u64) -> Option<DirEntry<'a>> {
-        self.entries.get(offset as usize).map(|e| DirEntry {
-            ino: e.ino,
-            // offset points to the next entry, not the current one
-            offset: offset + 1,
-            type_: u32::from(e.type_),
-            name: &e.name,
+    fn get_entry(&self, offset: u64) -> Option<(DirEntry<'_>, bool)> {
+        self.entries.get(offset as usize).map(|e| {
+            (
+                DirEntry {
+                    ino: e.ino,
+                    offset: offset + 1,
+                    type_: u32::from(e.type_),
+                    name: &e.name,
+                },
+                e.may_have_override,
+            )
         })
     }
 
-    fn fill_from_fd(&mut self, fd: RawFd) -> io::Result<()> {
+    fn fill_from_fd(&mut self, fd: RawFd, read_overrides: bool) -> io::Result<()> {
+        if read_overrides {
+            if self.fill_bulk(fd).is_some() {
+                return Ok(());
+            }
+            self.entries.clear();
+        }
+        self.fill_readdir(fd, read_overrides)
+    }
+
+    fn fill_bulk(&mut self, fd: RawFd) -> Option<()> {
+        // Darwin does not support mixing getattrlistbulk and readdir on one open stream.
+        let fd = unsafe {
+            libc::openat(
+                fd,
+                c".".as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return None;
+        }
+        let dir = unsafe { OwnedFd::from_raw_fd(fd) };
+        let mut attrs = libc::attrlist {
+            bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+            reserved: 0,
+            commonattr: libc::ATTR_CMN_RETURNED_ATTRS
+                | libc::ATTR_CMN_NAME
+                | libc::ATTR_CMN_OBJTYPE
+                | libc::ATTR_CMN_FILEID,
+            volattr: 0,
+            dirattr: 0,
+            fileattr: libc::ATTR_FILE_DATALENGTH,
+            forkattr: libc::ATTR_CMNEXT_EXT_FLAGS,
+        };
+        #[repr(align(8))]
+        struct Buffer([u8; 32 * 1024]);
+        let mut buffer = Buffer([0; 32 * 1024]);
+        loop {
+            let count = unsafe {
+                libc::getattrlistbulk(
+                    dir.as_raw_fd(),
+                    from_mut(&mut attrs).cast(),
+                    buffer.0.as_mut_ptr().cast(),
+                    buffer.0.len(),
+                    u64::from(libc::FSOPT_PACK_INVAL_ATTRS | libc::FSOPT_ATTR_CMN_EXTENDED),
+                )
+            };
+            match count {
+                ..0 => return None,
+                0 => return Some(()),
+                _ => {}
+            }
+
+            let mut bytes = buffer.0.as_slice();
+            for _ in 0..count {
+                let (entry, remaining) = BulkDirEntry::read(bytes)?;
+                bytes = remaining;
+                if !matches!(&*entry.name, b"." | b"..") {
+                    self.entries.push(entry);
+                }
+            }
+        }
+    }
+
+    fn fill_readdir(&mut self, fd: RawFd, read_overrides: bool) -> io::Result<()> {
         // fdopendir() takes ownership of the fd, so we need to obtain a new one
         // to be donated.
         let newfd = unsafe { libc::dup(fd) };
@@ -143,7 +275,14 @@ impl DirStream {
             // exact constants (`libc::DT_*`) on macOS, Linux, and FUSE.
             let type_ = unsafe { (*dentry).d_type };
 
-            self.entries.push(CachedDirEntry { ino, name, type_ });
+            let may_have_override =
+                read_overrides && matches!(type_, libc::DT_REG | libc::DT_UNKNOWN);
+            self.entries.push(CachedDirEntry {
+                ino,
+                name,
+                type_,
+                may_have_override,
+            });
         }
 
         unsafe { libc::closedir(dir) };
@@ -153,7 +292,7 @@ impl DirStream {
 
 struct HandleData {
     inode: Inode,
-    file: RwLock<File>,
+    file: Arc<RwLock<File>>,
     dirstream: Mutex<DirStream>,
 }
 
@@ -197,6 +336,22 @@ fn get_xattr_common(buf: &[u8]) -> io::Result<(Option<u32>, Option<u32>, Option<
     Ok((uid, gid, mode))
 }
 
+/// Whether the names `list` returns include `XATTR_KEY`. On APFS, asking for a name a file
+/// doesn't have takes several times longer than listing its names, and most files have no
+/// override, so the owner lookups list the names first. If the list fails or doesn't fit, it
+/// answers yes and the caller asks for the value directly.
+fn has_override_xattr(list: impl FnOnce(*mut libc::c_char, usize) -> isize) -> bool {
+    let mut names = [0u8; 1024];
+    let res = list(names.as_mut_ptr().cast(), names.len());
+    if res < 0 {
+        return true;
+    }
+    let key = &XATTR_KEY[..XATTR_KEY.len() - 1];
+    names[..res as usize]
+        .split(|c| *c == 0)
+        .any(|name| name == key)
+}
+
 fn get_xattr_fstat(
     fd: RawFd,
     st: bindings::stat64,
@@ -207,6 +362,9 @@ fn get_xattr_fstat(
     } else {
         0
     };
+    if !has_override_xattr(|names, len| unsafe { libc::flistxattr(fd, names, len, options) }) {
+        return Ok((None, None, None));
+    }
     let res = unsafe {
         libc::fgetxattr(
             fd,
@@ -231,12 +389,24 @@ fn get_xattr_lstat(
     path: &CString,
     st: bindings::stat64,
 ) -> io::Result<(Option<u32>, Option<u32>, Option<u32>)> {
-    let mut buf: Vec<u8> = vec![0; 32];
     let options = if (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
         libc::XATTR_NOFOLLOW
     } else {
         0
     };
+    get_xattr_path(path, options)
+}
+
+fn get_xattr_path(
+    path: &CStr,
+    options: libc::c_int,
+) -> io::Result<(Option<u32>, Option<u32>, Option<u32>)> {
+    if !has_override_xattr(|names, len| unsafe {
+        libc::listxattr(path.as_ptr(), names, len, options)
+    }) {
+        return Ok((None, None, None));
+    }
+    let mut buf = [0u8; 32];
     let res = unsafe {
         libc::getxattr(
             path.as_ptr(),
@@ -248,20 +418,23 @@ fn get_xattr_lstat(
         )
     };
     if res < 0 {
-        debug!("fget_xattr error: {res}");
+        debug!("get_xattr error: {res}");
         return Ok((None, None, None));
     }
 
-    buf.resize(res as usize, 0);
+    get_xattr_common(&buf[..res as usize])
+}
 
-    get_xattr_common(&buf)
+fn mode_to_dir_type(mode: libc::mode_t) -> u8 {
+    ((mode & libc::S_IFMT) >> 12) as u8
 }
 
 fn is_valid_owner(owner: Option<(u32, u32)>) -> bool {
-    if let Some(owner) = owner {
-        if owner.0 < UID_MAX && owner.1 < UID_MAX {
-            return true;
-        }
+    if let Some(owner) = owner
+        && owner.0 < UID_MAX
+        && owner.1 < UID_MAX
+    {
+        return true;
     }
 
     false
@@ -276,7 +449,7 @@ fn set_xattr_stat(
     owner: Option<(u32, u32)>,
     mode: Option<u32>,
 ) -> io::Result<()> {
-    let st = st.unwrap_or(istat(ctx, PermissionSemantics::LinuxComplete, file, true)?);
+    let st = st.unwrap_or(istat(ctx, Ownership::Xattr, file, true)?);
     let options = if (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
         libc::XATTR_NOFOLLOW
     } else {
@@ -290,7 +463,7 @@ fn set_xattr_stat(
     } else {
         let (orig_uid, orig_gid, orig_mode) = match file {
             InodeHandle::Fd(fd) => get_xattr_fstat(*fd, st)?,
-            InodeHandle::Path(ref c_path) => get_xattr_lstat(c_path, st)?,
+            InodeHandle::Path(c_path) => get_xattr_lstat(c_path, st)?,
         };
 
         let (uid, gid) = match owner {
@@ -385,8 +558,18 @@ fn set_stat(
 ) -> io::Result<()> {
     match semantics {
         PermissionSemantics::LinuxComplete => set_xattr_stat(ctx, file, st, owner, mode),
-        PermissionSemantics::LinuxSimplified => set_host_stat(file, owner, mode),
+        PermissionSemantics::LinuxSimplified | PermissionSemantics::LinuxSimplifiedFixedOwner => {
+            set_host_stat(file, owner, mode)
+        }
     }
+}
+
+/// Where the ownership that the guest sees comes from.
+#[derive(Debug, Clone, Copy)]
+enum Ownership {
+    Xattr,
+    Requester,
+    Fixed(u32, u32),
 }
 
 fn stat_xattr_common(
@@ -414,7 +597,7 @@ fn stat_xattr_common(
 
 fn fstat(
     ctx: &Context,
-    semantics: PermissionSemantics,
+    ownership: Ownership,
     fd: RawFd,
     host: bool,
 ) -> io::Result<bindings::stat64> {
@@ -427,14 +610,19 @@ fn fstat(
         // Safe because the kernel guarantees that the struct is now fully initialized.
         let mut st = unsafe { st.assume_init() };
         if !host {
-            match semantics {
-                PermissionSemantics::LinuxComplete => {
+            match ownership {
+                Ownership::Xattr => {
                     let (uid, gid, mode) = get_xattr_fstat(fd, st)?;
                     stat_xattr_common(&mut st, uid, gid, mode)
                 }
-                PermissionSemantics::LinuxSimplified => {
+                Ownership::Requester => {
                     st.st_uid = ctx.uid;
                     st.st_gid = ctx.gid;
+                    Ok(st)
+                }
+                Ownership::Fixed(uid, gid) => {
+                    st.st_uid = uid;
+                    st.st_gid = gid;
                     Ok(st)
                 }
             }
@@ -448,7 +636,7 @@ fn fstat(
 
 fn lstat(
     ctx: &Context,
-    semantics: PermissionSemantics,
+    ownership: Ownership,
     c_path: &CString,
     host: bool,
 ) -> io::Result<bindings::stat64> {
@@ -461,14 +649,19 @@ fn lstat(
         // Safe because the kernel guarantees that the struct is now fully initialized.
         let mut st = unsafe { st.assume_init() };
         if !host {
-            match semantics {
-                PermissionSemantics::LinuxComplete => {
+            match ownership {
+                Ownership::Xattr => {
                     let (uid, gid, mode) = get_xattr_lstat(c_path, st)?;
                     stat_xattr_common(&mut st, uid, gid, mode)
                 }
-                PermissionSemantics::LinuxSimplified => {
+                Ownership::Requester => {
                     st.st_uid = ctx.uid;
                     st.st_gid = ctx.gid;
+                    Ok(st)
+                }
+                Ownership::Fixed(uid, gid) => {
+                    st.st_uid = uid;
+                    st.st_gid = gid;
                     Ok(st)
                 }
             }
@@ -482,76 +675,13 @@ fn lstat(
 
 fn istat(
     ctx: &Context,
-    semantics: PermissionSemantics,
+    ownership: Ownership,
     ihandle: &InodeHandle,
     host: bool,
 ) -> io::Result<bindings::stat64> {
     match ihandle {
-        InodeHandle::Fd(fd) => fstat(ctx, semantics, *fd, host),
-        InodeHandle::Path(ref c_path) => lstat(ctx, semantics, c_path, host),
-    }
-}
-
-/// The caching policy that the file system should report to the FUSE client. By default the FUSE
-/// protocol uses close-to-open consistency. This means that any cached contents of the file are
-/// invalidated the next time that file is opened.
-#[derive(Debug, Default, Clone)]
-pub enum CachePolicy {
-    /// The client should never cache file data and all I/O should be directly forwarded to the
-    /// server. This policy must be selected when file contents may change without the knowledge of
-    /// the FUSE client (i.e., the file system does not have exclusive access to the directory).
-    Never,
-
-    /// The client is free to choose when and how to cache file data. This is the default policy and
-    /// uses close-to-open consistency as described in the enum documentation.
-    #[default]
-    Auto,
-
-    /// The client should always cache file data. This means that the FUSE client will not
-    /// invalidate any cached data that was returned by the file system the last time the file was
-    /// opened. This policy should only be selected when the file system has exclusive access to the
-    /// directory.
-    Always,
-}
-
-impl FromStr for CachePolicy {
-    type Err = &'static str;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "never" | "Never" | "NEVER" => Ok(CachePolicy::Never),
-            "auto" | "Auto" | "AUTO" => Ok(CachePolicy::Auto),
-            "always" | "Always" | "ALWAYS" => Ok(CachePolicy::Always),
-            _ => Err("invalid cache policy"),
-        }
-    }
-}
-
-/// The permission semantics to be emulated by this file system personality.
-#[derive(Debug, Default, Clone, Copy)]
-pub enum PermissionSemantics {
-    /// Be as close as possible to the common semantics of Linux file systems.
-    #[default]
-    LinuxComplete,
-
-    /// As `LinuxComplete`, with the following simplifications:
-    ///  - Extended attributes are not supported.
-    ///  - Idmaps are not supported.
-    ///  - Ownership bits are ignored, always returning the uid/gid from the process
-    ///    requesting the operation within the guest (obtained from `Context`).
-    ///  - Permissions bits are stored in the host, not as extended attributes.
-    LinuxSimplified,
-}
-
-impl TryFrom<u32> for PermissionSemantics {
-    type Error = ();
-
-    fn try_from(semantics: u32) -> Result<Self, Self::Error> {
-        match semantics {
-            0 => Ok(PermissionSemantics::LinuxComplete),
-            1 => Ok(PermissionSemantics::LinuxSimplified),
-            _ => Err(()),
-        }
+        InodeHandle::Fd(fd) => fstat(ctx, ownership, *fd, host),
+        InodeHandle::Path(c_path) => lstat(ctx, ownership, c_path, host),
     }
 }
 
@@ -594,7 +724,7 @@ pub struct Config {
     /// The path of the root directory.
     ///
     /// The default is `/`.
-    pub root_dir: String,
+    pub root_dir: PathBuf,
 
     /// Whether the file system should support Extended Attributes (xattr). Enabling this feature may
     /// have a significant impact on performance, especially on write parallelism. This is the result
@@ -619,6 +749,21 @@ pub struct Config {
     /// The permission semantics to be emulated. See the documentation for `PermissionSemantics` for
     /// more details.
     pub semantics: PermissionSemantics,
+
+    /// The owner that `PermissionSemantics::LinuxSimplifiedFixedOwner` reports for every file.
+    pub fixed_owner: Option<(u32, u32)>,
+}
+
+impl Config {
+    fn ownership(&self) -> Ownership {
+        match (self.semantics, self.fixed_owner) {
+            (PermissionSemantics::LinuxComplete, _) => Ownership::Xattr,
+            (PermissionSemantics::LinuxSimplifiedFixedOwner, Some((uid, gid))) => {
+                Ownership::Fixed(uid, gid)
+            }
+            _ => Ownership::Requester,
+        }
+    }
 }
 
 impl Default for Config {
@@ -628,12 +773,13 @@ impl Default for Config {
             attr_timeout: Duration::from_secs(5),
             cache_policy: Default::default(),
             writeback: false,
-            root_dir: String::from("/"),
+            root_dir: PathBuf::from("/"),
             xattr: true,
             proc_sfd_rawfd: None,
             export_fsid: 0,
             export_table: None,
             semantics: PermissionSemantics::LinuxComplete,
+            fixed_owner: None,
         }
     }
 }
@@ -659,9 +805,19 @@ pub struct PassthroughFs {
     cfg: Config,
 }
 
+/// Whether opening a file failed because the host may not write to it, be it for
+/// permissions, a read-only filesystem, or the file being executed right now. Matches Linux
+/// errno values because open_inode() reports errors already translated by linux_error().
+fn not_writable(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(LINUX_EPERM | LINUX_EACCES | LINUX_EROFS | LINUX_ETXTBSY)
+    )
+}
+
 impl PassthroughFs {
     pub fn new(cfg: Config, inode_alloc: Arc<InodeAllocator>) -> io::Result<PassthroughFs> {
-        let root = CString::new(cfg.root_dir.as_str()).expect("CString::new failed");
+        let root = CString::new(cfg.root_dir.as_os_str().as_encoded_bytes())?;
 
         // Safe because this doesn't modify any memory and we check the return value.
         let fd = unsafe {
@@ -789,7 +945,7 @@ impl PassthroughFs {
         mut add_entry: F,
     ) -> io::Result<()>
     where
-        F: FnMut(DirEntry) -> io::Result<usize>,
+        F: FnMut(DirEntry, bool) -> io::Result<usize>,
     {
         if size == 0 {
             return Ok(());
@@ -817,8 +973,9 @@ impl PassthroughFs {
         }
 
         if !ds.ready {
-            // Fill the cache on first call
-            if let Err(e) = ds.fill_from_fd(data.file.write().unwrap().as_raw_fd()) {
+            let read_overrides = matches!(self.cfg.ownership(), Ownership::Xattr);
+            if let Err(e) = ds.fill_from_fd(data.file.write().unwrap().as_raw_fd(), read_overrides)
+            {
                 if ds.entries.is_empty() {
                     return Err(e);
                 }
@@ -830,11 +987,11 @@ impl PassthroughFs {
             ds.ready = true;
         }
 
-        while let Some(entry) = ds.get_entry(offset) {
+        while let Some((entry, may_have_override)) = ds.get_entry(offset) {
             offset += 1;
 
             let name = entry.name;
-            match add_entry(entry) {
+            match add_entry(entry, may_have_override) {
                 Ok(size) => {
                     if size == 0 {
                         break;
@@ -860,10 +1017,11 @@ impl PassthroughFs {
         inode: Inode,
         kill_priv: bool,
         flags: u32,
+        directory: bool,
     ) -> io::Result<(Option<Handle>, OpenOptions)> {
         let flags = self.parse_open_flags(flags as i32);
 
-        let file = RwLock::new(self.open_inode(inode, flags)?);
+        let file = self.open_file(inode, flags, directory)?;
 
         // If O_TRUNC and kill_priv (OPEN_KILL_SUIDGID), clear security.capability and suid/sgid
         if (flags & libc::O_TRUNC) != 0 && kill_priv {
@@ -872,19 +1030,19 @@ impl PassthroughFs {
 
             remove_security_capability(&ihandle);
 
-            if let Ok(st) = fstat(ctx, self.cfg.semantics, fd, false) {
+            if let Ok(st) = fstat(ctx, self.cfg.ownership(), fd, false) {
                 let new_mode = clear_suid_sgid(st.st_mode as u32);
-                if new_mode != st.st_mode as u32 {
-                    if let Err(err) = set_stat(
+                if new_mode != st.st_mode as u32
+                    && let Err(err) = set_stat(
                         ctx,
                         self.cfg.semantics,
                         &ihandle,
                         Some(st),
                         None,
                         Some(new_mode),
-                    ) {
-                        error!("Couldn't clear suid/sgid for inode {inode}: {err}");
-                    }
+                    )
+                {
+                    error!("Couldn't clear suid/sgid for inode {inode}: {err}");
                 }
             }
         }
@@ -898,33 +1056,55 @@ impl PassthroughFs {
 
         self.handles.write().unwrap().insert(handle, Arc::new(data));
 
-        let mut opts = OpenOptions::empty();
-        match self.cfg.cache_policy {
-            // We only set the direct I/O option on files.
-            CachePolicy::Never => opts.set(OpenOptions::DIRECT_IO, flags & libc::O_DIRECTORY == 0),
-            CachePolicy::Always => {
-                if flags & libc::O_DIRECTORY == 0 {
-                    opts |= OpenOptions::KEEP_CACHE;
-                } else {
-                    opts |= OpenOptions::CACHE_DIR;
-                }
-            }
-            _ => {}
+        let opts = match self.cfg.cache_policy {
+            CachePolicy::Never if !directory => OpenOptions::DIRECT_IO,
+            CachePolicy::Always if directory => OpenOptions::CACHE_DIR,
+            CachePolicy::Always => OpenOptions::KEEP_CACHE,
+            _ => OpenOptions::empty(),
         };
 
         Ok((Some(handle), opts))
     }
 
+    fn open_file(
+        &self,
+        inode: Inode,
+        flags: i32,
+        directory: bool,
+    ) -> io::Result<Arc<RwLock<File>>> {
+        // A directory handle reads its entries at the descriptor offset, so it cannot share one.
+        let shareable =
+            !directory && flags & libc::O_ACCMODE == libc::O_RDONLY && flags & libc::O_TRUNC == 0;
+        if !shareable {
+            return Ok(Arc::new(RwLock::new(self.open_inode(inode, flags)?)));
+        }
+
+        let data = self
+            .inodes
+            .read()
+            .unwrap()
+            .get(&inode)
+            .cloned()
+            .ok_or_else(ebadf)?;
+        let mut shared = data.read_only_file.lock().unwrap();
+        if let Some(file) = shared.upgrade() {
+            return Ok(file);
+        }
+        let file = Arc::new(RwLock::new(self.open_inode(inode, flags)?));
+        *shared = Arc::downgrade(&file);
+        Ok(file)
+    }
+
     fn do_release(&self, inode: Inode, handle: Handle) -> io::Result<()> {
         let mut handles = self.handles.write().unwrap();
 
-        if let btree_map::Entry::Occupied(e) = handles.entry(handle) {
-            if e.get().inode == inode {
-                // We don't need to close the file here because that will happen automatically when
-                // the last `Arc` is dropped.
-                e.remove();
-                return Ok(());
-            }
+        if let btree_map::Entry::Occupied(e) = handles.entry(handle)
+            && e.get().inode == inode
+        {
+            // We don't need to close the file here because that will happen automatically when
+            // the last `Arc` is dropped.
+            e.remove();
+            return Ok(());
         }
 
         Err(ebadf())
@@ -933,16 +1113,21 @@ impl PassthroughFs {
     fn do_getattr(&self, ctx: &Context, inode: Inode) -> io::Result<(bindings::stat64, Duration)> {
         let ihandle = self.inode_to_handle(inode, true)?;
         let st = match ihandle {
-            InodeHandle::Path(c_path) => lstat(ctx, self.cfg.semantics, &c_path, false)?,
-            InodeHandle::Fd(fd) => fstat(ctx, self.cfg.semantics, fd, false)?,
+            InodeHandle::Path(c_path) => lstat(ctx, self.cfg.ownership(), &c_path, false)?,
+            InodeHandle::Fd(fd) => fstat(ctx, self.cfg.ownership(), fd, false)?,
         };
 
         Ok((st, self.cfg.attr_timeout))
     }
 
     fn grab_unlinked_fd(&self, parent_fd: RawFd, name: &CStr) -> io::Result<RawFd> {
-        let fd =
-            unsafe { libc::openat(parent_fd, name.as_ptr(), libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+        let fd = unsafe {
+            libc::openat(
+                parent_fd,
+                name.as_ptr(),
+                libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+            )
+        };
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -950,7 +1135,7 @@ impl PassthroughFs {
     }
 
     fn store_unlinked_fd(&self, ctx: &Context, unlinked_fd: RawFd) -> io::Result<bool> {
-        let st = fstat(ctx, self.cfg.semantics, unlinked_fd, true)?;
+        let st = fstat(ctx, self.cfg.ownership(), unlinked_fd, true)?;
         let altkey = InodeAltKey {
             ino: st.st_ino,
             dev: st.st_dev,
@@ -1328,7 +1513,7 @@ impl FileSystem for PassthroughFs {
     type Handle = Handle;
 
     fn init(&self, capable: FsOptions) -> io::Result<FsOptions> {
-        let root = CString::new(self.cfg.root_dir.as_str()).expect("CString::new failed");
+        let root = CString::new(self.cfg.root_dir.as_os_str().as_encoded_bytes())?;
 
         // Safe because this doesn't modify any memory and we check the return value.
         // We use `O_PATH` because we just want this for traversing the directory tree
@@ -1354,7 +1539,7 @@ impl FileSystem for PassthroughFs {
             gid: 0,
             pid: 0,
         };
-        let st = fstat(&ctx, self.cfg.semantics, f.as_raw_fd(), true)?;
+        let st = fstat(&ctx, self.cfg.ownership(), f.as_raw_fd(), true)?;
 
         // Safe because this doesn't modify any memory and there is no need to check the return
         // value because this system call always succeeds. We need to clear the umask here because
@@ -1376,6 +1561,7 @@ impl FileSystem for PassthroughFs {
                 dev: st.st_dev,
                 refcount: AtomicU64::new(2),
                 unlinked_fd: AtomicI64::new(-1),
+                read_only_file: Mutex::new(Weak::new()),
             }),
         );
 
@@ -1433,7 +1619,7 @@ impl FileSystem for PassthroughFs {
             .ok_or_else(ebadf)?;
 
         let c_path = self.name_to_path(parent, name)?;
-        let st = lstat(&ctx, self.cfg.semantics, &c_path, false)?;
+        let st = lstat(&ctx, self.cfg.ownership(), &c_path, false)?;
 
         debug!(
             "lookup: inode={} path={}",
@@ -1477,6 +1663,7 @@ impl FileSystem for PassthroughFs {
                     dev: st.st_dev,
                     refcount: AtomicU64::new(1),
                     unlinked_fd: AtomicI64::new(-1),
+                    read_only_file: Mutex::new(Weak::new()),
                 }),
             );
 
@@ -1513,7 +1700,7 @@ impl FileSystem for PassthroughFs {
         inode: Inode,
         flags: u32,
     ) -> io::Result<(Option<Handle>, OpenOptions)> {
-        self.do_open(&ctx, inode, false, flags | libc::O_DIRECTORY as u32)
+        self.do_open(&ctx, inode, false, flags, true)
     }
 
     fn releasedir(
@@ -1539,7 +1726,8 @@ impl FileSystem for PassthroughFs {
 
         let (host_mode, complete) = match self.cfg.semantics {
             PermissionSemantics::LinuxComplete => (0o700, true),
-            PermissionSemantics::LinuxSimplified => ((mode & !umask) as u16, false),
+            PermissionSemantics::LinuxSimplified
+            | PermissionSemantics::LinuxSimplifiedFixedOwner => ((mode & !umask) as u16, false),
         };
 
         // Safe because this doesn't modify any memory and we check the return value.
@@ -1578,12 +1766,41 @@ impl FileSystem for PassthroughFs {
         handle: Handle,
         size: u32,
         offset: u64,
-        add_entry: F,
+        mut add_entry: F,
     ) -> io::Result<()>
     where
         F: FnMut(DirEntry) -> io::Result<usize>,
     {
-        self.do_readdir(inode, handle, size, offset, add_entry)
+        let mut path = Vec::new();
+        self.do_readdir(
+            inode,
+            handle,
+            size,
+            offset,
+            |mut entry, may_have_override| {
+                if may_have_override {
+                    if path.is_empty() {
+                        path = self.name_to_path(inode, c"")?.into_bytes();
+                    }
+                    let prefix_len = path.len();
+                    path.extend_from_slice(entry.name);
+                    path.push(0);
+                    let entry_path = CStr::from_bytes_with_nul(&path).map_err(|_| einval())?;
+                    let metadata = get_xattr_path(entry_path, libc::XATTR_NOFOLLOW);
+                    path.truncate(prefix_len);
+                    if let Some(mode) = metadata?.2 {
+                        let type_ = mode_to_dir_type(mode as libc::mode_t);
+                        if matches!(
+                            type_,
+                            libc::DT_CHR | libc::DT_BLK | libc::DT_FIFO | libc::DT_SOCK
+                        ) {
+                            entry.type_ = u32::from(type_);
+                        }
+                    }
+                }
+                add_entry(entry)
+            },
+        )
     }
 
     fn readdirplus<F>(
@@ -1598,7 +1815,7 @@ impl FileSystem for PassthroughFs {
     where
         F: FnMut(DirEntry, Entry) -> io::Result<usize>,
     {
-        self.do_readdir(inode, handle, size, offset, |dir_entry| {
+        self.do_readdir(inode, handle, size, offset, |mut dir_entry, _| {
             // The directory stream keeps each name without a NUL, and without "." and "..".
             let name = CString::new(dir_entry.name).map_err(|_| einval())?;
             let entry = match self.lookup(ctx, inode, &name) {
@@ -1610,6 +1827,7 @@ impl FileSystem for PassthroughFs {
                 }
                 Err(e) => return Err(e),
             };
+            dir_entry.type_ = u32::from(mode_to_dir_type(entry.attr.st_mode));
             let looked_up = entry.inode;
             match add_entry(dir_entry, entry) {
                 // The entry did not fit, so the kernel never saw the reference this lookup took.
@@ -1633,7 +1851,7 @@ impl FileSystem for PassthroughFs {
         kill_priv: bool,
         flags: u32,
     ) -> io::Result<(Option<Handle>, OpenOptions)> {
-        self.do_open(&ctx, inode, kill_priv, flags)
+        self.do_open(&ctx, inode, kill_priv, flags, false)
     }
 
     fn release(
@@ -1672,7 +1890,8 @@ impl FileSystem for PassthroughFs {
                 };
                 (mode, true)
             }
-            PermissionSemantics::LinuxSimplified => (mode & !(umask & 0o777), false),
+            PermissionSemantics::LinuxSimplified
+            | PermissionSemantics::LinuxSimplifiedFixedOwner => (mode & !(umask & 0o777), false),
         };
 
         // Safe because this doesn't modify any memory and we check the return value. We don't
@@ -1690,18 +1909,18 @@ impl FileSystem for PassthroughFs {
         }
         let ihandle = InodeHandle::Fd(fd);
 
-        if complete {
-            if let Err(e) = set_stat(
+        if complete
+            && let Err(e) = set_stat(
                 &ctx,
                 self.cfg.semantics,
                 &ihandle,
                 None,
                 Some((ctx.uid, ctx.gid)),
                 Some(libc::S_IFREG as u32 | (mode & !(umask & 0o777))),
-            ) {
-                unsafe { libc::close(fd) };
-                return Err(e);
-            }
+            )
+        {
+            unsafe { libc::close(fd) };
+            return Err(e);
         }
 
         // Set security context
@@ -1717,7 +1936,7 @@ impl FileSystem for PassthroughFs {
         }
 
         // Safe because we just opened this fd.
-        let file = RwLock::new(unsafe { File::from_raw_fd(fd) });
+        let file = Arc::new(RwLock::new(unsafe { File::from_raw_fd(fd) }));
 
         let entry = self.lookup(ctx, parent, name)?;
 
@@ -1780,9 +1999,9 @@ impl FileSystem for PassthroughFs {
         size: u32,
         offset: u64,
         _lock_owner: Option<u64>,
-        _delayed_write: bool,
+        delayed_write: bool,
         kill_priv: bool,
-        _flags: u32,
+        flags: u32,
     ) -> io::Result<usize> {
         let data = self
             .handles
@@ -1793,10 +2012,19 @@ impl FileSystem for PassthroughFs {
             .cloned()
             .ok_or_else(ebadf)?;
 
-        // This is safe because read_to uses pwritev64, so the underlying file descriptor
-        // offset is not affected by this operation.
         let f = data.file.read().unwrap();
-        let result = r.read_to(&f, size as usize, offset);
+        // macOS ignores `O_APPEND` for positioned writes, so the writeback of a shared
+        // mapping lands at its offset like it should. The guest's own appends must land
+        // after anything the host appended in the meantime, though, so send them through
+        // `writev`, which `O_APPEND` does apply to.
+        // With writeback caching the kernel handles `O_APPEND`.
+        let writeback = self.writeback.load(Ordering::Relaxed);
+        let result = if flags & bindings::LINUX_O_APPEND as u32 != 0 && !delayed_write && !writeback
+        {
+            r.append_to(&f, size as usize)
+        } else {
+            r.read_to(&f, size as usize, offset)
+        };
 
         // If write succeeded and kill_priv is set, clear security.capability and suid/sgid
         if result.is_ok() && kill_priv {
@@ -1805,7 +2033,7 @@ impl FileSystem for PassthroughFs {
 
             remove_security_capability(&ihandle);
 
-            if let Ok(st) = fstat(&ctx, self.cfg.semantics, fd, false) {
+            if let Ok(st) = fstat(&ctx, self.cfg.ownership(), fd, false) {
                 let new_mode = clear_suid_sgid(st.st_mode as u32);
                 if new_mode != st.st_mode as u32 {
                     // Update mode in xattr
@@ -1886,7 +2114,7 @@ impl FileSystem for PassthroughFs {
             };
 
             remove_security_capability(&ihandle);
-            let st = istat(&ctx, self.cfg.semantics, &ihandle, false)?;
+            let st = istat(&ctx, self.cfg.ownership(), &ihandle, false)?;
 
             // Clear suid/sgid if UID or GID is being changed
             let new_mode = clear_suid_sgid(st.st_mode as u32);
@@ -1916,7 +2144,7 @@ impl FileSystem for PassthroughFs {
 
                     // Clear security.capability on truncate unconditionally
                     remove_security_capability(&ihandle);
-                    let st = fstat(&ctx, self.cfg.semantics, fd, false)?;
+                    let st = fstat(&ctx, self.cfg.ownership(), fd, false)?;
                     let new_mode = clear_suid_sgid(st.st_mode as u32);
                     if new_mode != st.st_mode as u32 {
                         set_stat(
@@ -1943,7 +2171,7 @@ impl FileSystem for PassthroughFs {
                     // reuse the FD we just opened, thus reducing the number of syscalls.
                     let ihandle = InodeHandle::Fd(f.as_raw_fd());
                     remove_security_capability(&ihandle);
-                    let st = istat(&ctx, self.cfg.semantics, &ihandle, false)?;
+                    let st = istat(&ctx, self.cfg.ownership(), &ihandle, false)?;
                     let new_mode = clear_suid_sgid(st.st_mode as u32);
                     if new_mode != st.st_mode as u32 {
                         set_stat(
@@ -1988,7 +2216,7 @@ impl FileSystem for PassthroughFs {
             // Safe because this doesn't modify any memory and we check the return value.
             let res = match ihandle {
                 InodeHandle::Fd(fd) => unsafe { libc::futimens(fd, tvs.as_ptr()) },
-                InodeHandle::Path(ref c_path) => unsafe {
+                InodeHandle::Path(c_path) => unsafe {
                     let fd = libc::open(c_path.as_ptr(), libc::O_SYMLINK | libc::O_CLOEXEC);
                     let res = libc::futimens(fd, tvs.as_ptr());
                     libc::close(fd);
@@ -2084,7 +2312,8 @@ impl FileSystem for PassthroughFs {
             if ((flags as i32) & bindings::LINUX_RENAME_WHITEOUT) != 0 {
                 let (host_mode, complete) = match self.cfg.semantics {
                     PermissionSemantics::LinuxComplete => (0o600, true),
-                    PermissionSemantics::LinuxSimplified => {
+                    PermissionSemantics::LinuxSimplified
+                    | PermissionSemantics::LinuxSimplifiedFixedOwner => {
                         (((libc::S_IFCHR | 0o600) as u32), false)
                     }
                 };
@@ -2096,18 +2325,18 @@ impl FileSystem for PassthroughFs {
                     )
                 };
                 if fd > 0 {
-                    if complete {
-                        if let Err(e) = set_stat(
+                    if complete
+                        && let Err(e) = set_stat(
                             &ctx,
                             self.cfg.semantics,
                             &InodeHandle::Fd(fd),
                             None,
                             None,
                             Some((libc::S_IFCHR | 0o600) as u32),
-                        ) {
-                            unsafe { libc::close(fd) };
-                            return Err(e);
-                        }
+                        )
+                    {
+                        unsafe { libc::close(fd) };
+                        return Err(e);
                     }
 
                     unsafe { libc::close(fd) };
@@ -2141,7 +2370,8 @@ impl FileSystem for PassthroughFs {
             PermissionSemantics::LinuxComplete => {
                 self.mknod_complete(ctx, parent, name, mode, rdev, umask, extensions)
             }
-            PermissionSemantics::LinuxSimplified => {
+            PermissionSemantics::LinuxSimplified
+            | PermissionSemantics::LinuxSimplifiedFixedOwner => {
                 self.mknod_simplified(ctx, parent, name, mode, rdev, umask, extensions)
             }
         }
@@ -2306,8 +2536,8 @@ impl FileSystem for PassthroughFs {
 
     fn access(&self, ctx: Context, inode: Inode, mask: u32) -> io::Result<()> {
         let st = match self.inode_to_handle(inode, true)? {
-            InodeHandle::Path(c_path) => lstat(&ctx, self.cfg.semantics, &c_path, false)?,
-            InodeHandle::Fd(fd) => fstat(&ctx, self.cfg.semantics, fd, false)?,
+            InodeHandle::Path(c_path) => lstat(&ctx, self.cfg.ownership(), &c_path, false)?,
+            InodeHandle::Fd(fd) => fstat(&ctx, self.cfg.ownership(), fd, false)?,
         };
 
         let mode = mask as i32 & (libc::R_OK | libc::W_OK | libc::X_OK);
@@ -2375,6 +2605,12 @@ impl FileSystem for PassthroughFs {
         }
 
         if name.to_bytes().starts_with(MACOS_XATTR_PREFIX) {
+            return Err(linux_error(io::Error::from_raw_os_error(libc::EOPNOTSUPP)));
+        }
+
+        // macOS would keep a POSIX ACL as an inert xattr, without the mode it sets:
+        // refusing it makes the guest set the mode with chmod(2) instead.
+        if name.to_bytes().starts_with(b"system.posix_acl_") {
             return Err(linux_error(io::Error::from_raw_os_error(libc::EOPNOTSUPP)));
         }
 
@@ -2631,7 +2867,7 @@ impl FileSystem for PassthroughFs {
                 // The best thing we can do here is extend the file to (offset + length).
                 // This doesn't adhere to the same semantics, but should work fine (albeit
                 // less performant) for most guest applications.
-                let st = fstat(&ctx, self.cfg.semantics, fd, true)?;
+                let st = fstat(&ctx, self.cfg.ownership(), fd, true)?;
                 let new_length = (offset + length) as i64;
 
                 if keep_size {
@@ -2743,23 +2979,41 @@ impl FileSystem for PassthroughFs {
             return Err(linux_error(io::Error::from_raw_os_error(libc::ENOSYS)));
         }
 
+        let writable = (flags & fuse::SetupmappingFlags::WRITE.bits()) != 0;
+
+        let prot_flags = if writable {
+            libc::PROT_READ | libc::PROT_WRITE
+        } else {
+            libc::PROT_READ
+        };
+
         if (moffset + len) > shm_size {
             return Err(linux_error(io::Error::from_raw_os_error(libc::EINVAL)));
         }
 
         let guest_addr = guest_shm_base + moffset;
 
-        debug!("setupmapping: ino {inode:?} guest_addr={guest_addr:x} len={len} flags={flags:#x}");
+        debug!("setupmapping: ino {inode:?} guest_addr={guest_addr:x} len={len}");
 
-        // The worker maps every DAX window into the guest read/write/exec, and HVF refuses
-        // that for a PROT_READ mapping (HV_ERROR), which is what a read-only window used to
-        // get. So map the file writable, MAP_SHARED, whatever the guest asked for; a file the
-        // host can't write gets a private (copy-on-write) mapping instead, which HVF accepts
-        // but which doesn't see later changes to the file.
-        let _ = flags;
-        let (file, map_flags) = match self.open_inode(inode, libc::O_RDWR) {
-            Ok(file) => (file, libc::MAP_SHARED),
-            Err(_) => (self.open_inode(inode, libc::O_RDONLY)?, libc::MAP_PRIVATE),
+        // HVF maps no MAP_SHARED mapping of a file opened O_RDONLY into the guest, whatever
+        // permissions are asked for. A read-only window therefore opens the file O_RDWR as
+        // well, and is kept read-only by mapping it into the guest without write access. A
+        // file the host may not write falls back to a private mapping: HVF maps it, but it
+        // doesn't see later changes to the file.
+        let (file, map_flags) = if writable {
+            (self.open_inode(inode, libc::O_RDWR)?, libc::MAP_SHARED)
+        } else {
+            match self.open_inode(inode, libc::O_RDWR) {
+                Ok(file) => (file, libc::MAP_SHARED),
+                Err(e) if not_writable(&e) => {
+                    warn!(
+                        "setupmapping: ino {inode:?} cannot be opened for writing, mapping it \
+                         privately: the guest won't see later writes to the file"
+                    );
+                    (self.open_inode(inode, libc::O_RDONLY)?, libc::MAP_PRIVATE)
+                }
+                Err(e) => return Err(e),
+            }
         };
         let fd = file.as_raw_fd();
 
@@ -2767,7 +3021,7 @@ impl FileSystem for PassthroughFs {
             libc::mmap(
                 null_mut(),
                 len as usize,
-                libc::PROT_READ | libc::PROT_WRITE,
+                prot_flags,
                 map_flags,
                 fd,
                 foffset as libc::off_t,
@@ -2788,6 +3042,7 @@ impl FileSystem for PassthroughFs {
                 host_addr as u64,
                 guest_addr,
                 len,
+                writable,
             ))
             .unwrap();
         if !reply_receiver.recv().unwrap() {
@@ -2852,5 +3107,295 @@ impl FileSystem for PassthroughFs {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::virtio::fs::read_only::PassthroughFsRo;
+    use std::fs;
+    use std::path::PathBuf;
+
+    const CTX: Context = Context {
+        uid: 0,
+        gid: 0,
+        pid: 0,
+    };
+    const LINUX_ARM64_O_DIRECT: i32 = 1 << 16;
+
+    struct Share {
+        dir: PathBuf,
+        fs: PassthroughFs,
+    }
+
+    impl Share {
+        fn with_file(name: &str) -> Self {
+            Self::with_file_and_policy(name, CachePolicy::default())
+        }
+
+        fn with_file_and_policy(name: &str, cache_policy: CachePolicy) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("libkrun-passthrough-{}-{name}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(name), b"contents").unwrap();
+            let cfg = Config {
+                root_dir: dir.clone(),
+                cache_policy,
+                ..Default::default()
+            };
+            let fs = PassthroughFs::new(cfg, Arc::new(InodeAllocator::new())).unwrap();
+            fs.init(FsOptions::empty()).unwrap();
+            Share { dir, fs }
+        }
+
+        fn inode(&self, name: &str) -> Inode {
+            let name = CString::new(name).unwrap();
+            self.fs.lookup(CTX, fuse::ROOT_ID, &name).unwrap().inode
+        }
+
+        fn open(&self, inode: Inode, flags: i32) -> Handle {
+            self.fs
+                .open(CTX, inode, false, flags as u32)
+                .unwrap()
+                .0
+                .unwrap()
+        }
+
+        fn fd(&self, handle: Handle) -> RawFd {
+            self.fs.handles.read().unwrap()[&handle]
+                .file
+                .read()
+                .unwrap()
+                .as_raw_fd()
+        }
+    }
+
+    impl Drop for Share {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn read_only_share_lists_existing_special_files() {
+        let share = Share::with_file("data");
+        File::create(share.dir.join("empty")).unwrap();
+        for (name, mode) in [(c"fifo", libc::S_IFIFO), (c"whiteout", libc::S_IFCHR)] {
+            share
+                .fs
+                .mknod(
+                    CTX,
+                    fuse::ROOT_ID,
+                    name,
+                    u32::from(mode),
+                    0,
+                    0,
+                    Extensions::default(),
+                )
+                .unwrap();
+        }
+
+        let readonly =
+            PassthroughFsRo::new(share.fs.cfg.clone(), Arc::new(InodeAllocator::new())).unwrap();
+        readonly.init(FsOptions::DO_READDIRPLUS).unwrap();
+        let handle = readonly
+            .opendir(CTX, fuse::ROOT_ID, libc::O_RDONLY as u32)
+            .unwrap()
+            .0
+            .unwrap();
+        let expected = BTreeMap::from([
+            (b"data".to_vec(), u32::from(libc::DT_REG)),
+            (b"empty".to_vec(), u32::from(libc::DT_REG)),
+            (b"fifo".to_vec(), u32::from(libc::DT_FIFO)),
+            (b"whiteout".to_vec(), u32::from(libc::DT_CHR)),
+        ]);
+        let mut types = BTreeMap::new();
+        readonly
+            .readdir(CTX, fuse::ROOT_ID, handle, 4096, 0, |entry| {
+                types.insert(entry.name.to_vec(), entry.type_);
+                Ok(1)
+            })
+            .unwrap();
+        assert_eq!(types, expected);
+
+        types.clear();
+        readonly
+            .readdirplus(CTX, fuse::ROOT_ID, handle, 4096, 0, |entry, attrs| {
+                assert_eq!(entry.type_, u32::from(mode_to_dir_type(attrs.attr.st_mode)));
+                types.insert(entry.name.to_vec(), entry.type_);
+                Ok(1)
+            })
+            .unwrap();
+        assert_eq!(types, expected);
+    }
+
+    #[test]
+    fn read_only_handles_of_one_inode_share_a_host_file() {
+        let share = Share::with_file("shared");
+        let inode = share.inode("shared");
+
+        let first = share.open(inode, libc::O_RDONLY);
+        let second = share.open(inode, libc::O_RDONLY);
+
+        assert_eq!(share.fd(first), share.fd(second));
+    }
+
+    #[test]
+    fn read_only_handles_with_other_flags_share_the_host_file() {
+        let share = Share::with_file("flags");
+        let inode = share.inode("flags");
+
+        let plain = share.open(inode, libc::O_RDONLY);
+        for flags in [
+            bindings::LINUX_O_NONBLOCK,
+            bindings::LINUX_O_SYNC,
+            LINUX_ARM64_O_DIRECT,
+        ] {
+            let handle = share.open(inode, libc::O_RDONLY | flags);
+            assert_eq!(share.fd(plain), share.fd(handle), "flags {flags:#x}");
+        }
+    }
+
+    #[test]
+    fn a_writable_handle_gets_its_own_host_file() {
+        let share = Share::with_file("writable");
+        let inode = share.inode("writable");
+
+        let reader = share.open(inode, libc::O_RDONLY);
+        let writer = share.open(inode, libc::O_RDWR);
+
+        assert_ne!(share.fd(reader), share.fd(writer));
+    }
+
+    #[test]
+    fn directory_handles_keep_their_own_host_file() {
+        let share = Share::with_file("dirs");
+
+        let flags = libc::O_RDONLY as u32;
+        let first = share
+            .fs
+            .opendir(CTX, fuse::ROOT_ID, flags)
+            .unwrap()
+            .0
+            .unwrap();
+        let second = share
+            .fs
+            .opendir(CTX, fuse::ROOT_ID, flags)
+            .unwrap()
+            .0
+            .unwrap();
+
+        assert_ne!(share.fd(first), share.fd(second));
+    }
+
+    #[test]
+    fn cache_policy_applies_file_and_directory_options() {
+        for (name, policy, file_options, directory_options) in [
+            (
+                "uncached",
+                CachePolicy::Never,
+                OpenOptions::DIRECT_IO,
+                OpenOptions::empty(),
+            ),
+            (
+                "cached",
+                CachePolicy::Always,
+                OpenOptions::KEEP_CACHE,
+                OpenOptions::CACHE_DIR,
+            ),
+        ] {
+            let share = Share::with_file_and_policy(name, policy);
+            let inode = share.inode(name);
+            let flags = (libc::O_RDONLY | LINUX_ARM64_O_DIRECT) as u32;
+            let (_, options) = share.fs.open(CTX, inode, false, flags).unwrap();
+            assert_eq!(options, file_options, "{policy:?} file");
+
+            let (_, options) = share
+                .fs
+                .opendir(CTX, fuse::ROOT_ID, libc::O_RDONLY as u32)
+                .unwrap();
+            assert_eq!(options, directory_options, "{policy:?} directory");
+        }
+    }
+
+    #[test]
+    fn the_shared_host_file_closes_with_the_last_handle() {
+        let share = Share::with_file("released");
+        let inode = share.inode("released");
+        let first = share.open(inode, libc::O_RDONLY);
+        let second = share.open(inode, libc::O_RDONLY);
+
+        let shared = Arc::downgrade(&share.fs.handles.read().unwrap()[&first].file);
+
+        share.fs.do_release(inode, first).unwrap();
+        assert!(shared.upgrade().is_some());
+        share.fs.do_release(inode, second).unwrap();
+
+        assert!(shared.upgrade().is_none());
+    }
+
+    fn override_of(path: &CString) -> (Option<u32>, Option<u32>, Option<u32>) {
+        let mut st = MaybeUninit::<bindings::stat64>::zeroed();
+        assert_eq!(unsafe { libc::lstat(path.as_ptr(), st.as_mut_ptr()) }, 0);
+        get_xattr_lstat(path, unsafe { st.assume_init() }).unwrap()
+    }
+
+    #[test]
+    fn test_override_xattr_read_only_when_the_file_has_it() {
+        let path = std::env::temp_dir().join(format!("krun-xattr-{}", std::process::id()));
+        File::create(&path).unwrap();
+        let c_path = CString::new(path.to_str().unwrap()).unwrap();
+        let set = |name: &[u8], value: &[u8]| {
+            let res = unsafe {
+                libc::setxattr(
+                    c_path.as_ptr(),
+                    name.as_ptr().cast(),
+                    value.as_ptr().cast(),
+                    value.len(),
+                    0,
+                    0,
+                )
+            };
+            assert_eq!(res, 0);
+        };
+
+        assert_eq!(override_of(&c_path), (None, None, None));
+        // Other names alone don't count.
+        set(b"user.other\0", b"1");
+        assert_eq!(override_of(&c_path), (None, None, None));
+        set(XATTR_KEY, b"1000:1001:0644");
+        assert_eq!(override_of(&c_path), (Some(1000), Some(1001), Some(0o644)));
+
+        let fd = File::open(&path).unwrap();
+        let mut st = MaybeUninit::<bindings::stat64>::zeroed();
+        assert_eq!(unsafe { libc::fstat(fd.as_raw_fd(), st.as_mut_ptr()) }, 0);
+        let st = unsafe { st.assume_init() };
+        assert_eq!(
+            get_xattr_fstat(fd.as_raw_fd(), st).unwrap(),
+            (Some(1000), Some(1001), Some(0o644))
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn test_has_override_xattr() {
+        let list = |names: &'static [u8]| {
+            move |buf: *mut libc::c_char, len: usize| {
+                assert!(names.len() <= len);
+                unsafe { std::ptr::copy_nonoverlapping(names.as_ptr(), buf.cast(), names.len()) };
+                names.len() as isize
+            }
+        };
+        assert!(!has_override_xattr(list(b"")));
+        assert!(!has_override_xattr(list(b"com.apple.provenance\0")));
+        assert!(!has_override_xattr(list(
+            b"user.containers.override_stat.x\0"
+        )));
+        assert!(has_override_xattr(list(
+            b"com.apple.provenance\0user.containers.override_stat\0"
+        )));
+        // A list that fails or doesn't fit sends the caller to ask directly.
+        assert!(has_override_xattr(|_, _| -1));
     }
 }
