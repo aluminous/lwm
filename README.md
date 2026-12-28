@@ -58,6 +58,14 @@ Settings live in `~/.local/share/lwm/machines/NAME/config.toml` (or under
 `$LWM_HOME`): CPUs, memory, mounts, DAX window size, registries, and the
 memory-return knobs. They apply on the next start.
 
+## Pulling images behind a custom CA
+
+`lwm init` and `lwm upgrade` trust the certificates macOS trusts, so a corporate
+root CA that is trusted in the keychain works for downloading guest images. To
+use a PEM bundle instead of the keychain, set `SSL_CERT_FILE`. This covers only
+lwm's own downloads; for the engine inside the VM, see
+[Registries](#registries-ca-certificates-and-mirrors).
+
 ## Upgrades
 
 Machines keep their guest image current. A running machine checks its image
