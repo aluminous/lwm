@@ -39,12 +39,18 @@ pub fn version(id: &str) -> String {
     Image::open(id).map(|i| i.meta.version).unwrap_or_else(|_| id.chars().take(12).collect())
 }
 
-/// Point config.toml at another image. Only that line is edited, so comments stay.
+/// Point config.toml at another image. Only the id is edited, so comments stay, and a
+/// config.toml that is a symlink (say, into a dotfiles repo) stays one.
 pub fn set_image(m: &Machine, id: &str) -> Result<()> {
-    let p = m.config_path();
+    edit_image_id(&m.config_path(), id)
+}
+
+fn edit_image_id(path: &Path, id: &str) -> Result<()> {
+    let p = path.canonicalize().with_context(|| format!("reading {}", path.display()))?;
     let new = replace_image_id(&std::fs::read_to_string(&p)?, id).with_context(|| format!("editing {}", p.display()))?;
     let tmp = p.with_extension("toml.tmp");
     std::fs::write(&tmp, new)?;
+    std::fs::set_permissions(&tmp, std::fs::metadata(&p)?.permissions())?;
     std::fs::rename(&tmp, &p)?;
     Ok(())
 }
@@ -56,7 +62,9 @@ fn replace_image_id(toml: &str, id: &str) -> Result<String> {
     for line in toml.split_inclusive('\n') {
         in_table |= line.trim_start().starts_with('[');
         if !done && !in_table && line.split('=').next().map(str::trim) == Some("image_id") {
-            out += &format!("image_id = \"{id}\"\n");
+            // ids have no '#', so the first one starts a comment
+            let comment = line.find('#').map(|i| format!("  {}", line[i..].trim_end())).unwrap_or_default();
+            out += &format!("image_id = \"{id}\"{comment}\n");
             done = true;
         } else {
             out += line;
@@ -159,6 +167,28 @@ mod tests {
         let n = replace_image_id(t, "new").unwrap();
         assert_eq!(n, t.replace("\"old\"", "\"new\""));
         assert!(replace_image_id("[x]\nimage_id = \"keep\"\n", "new").is_err());
+    }
+
+    #[test]
+    fn image_id_edit_keeps_its_comment() {
+        let n = replace_image_id("image_id = \"old\"  # note\ncpus = 4\n", "new").unwrap();
+        assert_eq!(n, "image_id = \"new\"  # note\ncpus = 4\n");
+    }
+
+    #[test]
+    fn image_id_edit_follows_symlinks_and_keeps_the_mode() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let d = std::env::temp_dir().join(format!("lwm-test-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let (real, link) = (d.join("real.toml"), d.join("config.toml"));
+        std::fs::write(&real, "image_id = \"old\"\ncpus = 4\n").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+        symlink(&real, &link).unwrap();
+        edit_image_id(&link, "new").unwrap();
+        assert!(link.symlink_metadata().unwrap().is_symlink());
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "image_id = \"new\"\ncpus = 4\n");
+        assert_eq!(std::fs::metadata(&real).unwrap().permissions().mode() & 0o777, 0o600);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
