@@ -135,8 +135,15 @@ which also need their own mirror settings (`containerdConfigPatches`).
 
 ## amd64 images
 
-x86 images run through [FEX](https://github.com/FEX-Emu/FEX), which is part of
-the guest image:
+x86 images can run through [FEX](https://github.com/FEX-Emu/FEX), which is part
+of the guest image. This is behind a cargo feature that is off by default, so
+the released binary doesn't have it. Build lwm with it, then restart the machine:
+
+```sh
+cargo install --git https://github.com/aluminous/lwm --features x86-emulation
+```
+
+Then:
 
 ```sh
 docker run --rm --platform linux/amd64 alpine uname -m    # x86_64
@@ -153,7 +160,7 @@ only. Without it, FEX orders memory in software, which is slower.
 
 32-bit x86 (`linux/386`) images work too.
 
-To turn emulation off, set `x86_emulation = false` in `config.toml` and restart
+To turn emulation off for one machine, set `x86_emulation = false` in `config.toml` and restart
 the machine.
 
 ## Tested with

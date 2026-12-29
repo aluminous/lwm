@@ -19,6 +19,7 @@ pub struct Config {
     #[serde(default = "default_true")]
     pub auto_upgrade: bool,
     /// Run x86 (amd64 and i386) programs and images through FEX.
+    #[cfg(feature = "x86-emulation")]
     #[serde(default = "default_true")]
     pub x86_emulation: bool,
     /// Host directories shared into the guest at the same path.
@@ -108,6 +109,7 @@ impl Config {
             image: image.into(),
             image_id: image_id.into(),
             auto_upgrade: true,
+            #[cfg(feature = "x86-emulation")]
             x86_emulation: true,
             mounts: default_mounts(),
             dax_mib: default_dax(),
@@ -133,6 +135,15 @@ impl Config {
         Ok(())
     }
 
+    #[cfg(feature = "x86-emulation")]
+    fn x86(&self) -> bool {
+        self.x86_emulation
+    }
+    #[cfg(not(feature = "x86-emulation"))]
+    fn x86(&self) -> bool {
+        false
+    }
+
     /// The settings the guest reads at boot (sourced by /sbin/lwm-init).
     pub fn guest_env(&self, name: &str) -> String {
         let mounts: Vec<String> = self
@@ -148,7 +159,7 @@ impl Config {
             self.memory.report_order,
             if self.memory.reclaim { 1 } else { 0 },
             self.memory.reclaim_interval,
-            if self.x86_emulation { 1 } else { 0 },
+            if self.x86() { 1 } else { 0 },
             mounts.join(" ")
         )
     }
@@ -260,6 +271,7 @@ mod tests {
         Config::new(2, 2048, 20, "docker", "example.com/image:latest", "id")
     }
 
+    #[cfg(feature = "x86-emulation")]
     #[test]
     fn x86_emulation_is_on_by_default() {
         let c = cfg();
@@ -267,6 +279,7 @@ mod tests {
         assert!(c.guest_env("m").contains("\nX86=1\n"));
     }
 
+    #[cfg(feature = "x86-emulation")]
     #[test]
     fn x86_emulation_can_be_turned_off() {
         let s = toml::to_string_pretty(&cfg()).unwrap();
@@ -275,6 +288,7 @@ mod tests {
         assert!(c.guest_env("m").contains("\nX86=0\n"));
     }
 
+    #[cfg(feature = "x86-emulation")]
     #[test]
     fn configs_without_x86_emulation_turn_it_on() {
         let s = toml::to_string_pretty(&cfg()).unwrap();
@@ -283,5 +297,15 @@ mod tests {
         let c: Config = toml::from_str(&old).unwrap();
         assert!(c.x86_emulation);
         assert!(c.guest_env("m").contains("\nX86=1\n"));
+    }
+
+    #[cfg(not(feature = "x86-emulation"))]
+    #[test]
+    fn x86_emulation_needs_the_feature() {
+        let s = toml::to_string_pretty(&cfg()).unwrap();
+        assert!(!s.contains("x86_emulation"));
+        // a config from an lwm built with the feature still loads
+        let c: Config = toml::from_str(&format!("x86_emulation = true\n{s}")).unwrap();
+        assert!(c.guest_env("m").contains("\nX86=0\n"));
     }
 }

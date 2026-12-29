@@ -18,7 +18,7 @@ done
 
 mkdir -p /run/lwm/config
 mount -t virtiofs -o ro lwm-config /run/lwm/config 2>/dev/null
-ENGINE=docker HOSTNAME=lwm REPORT_ORDER=2 RECLAIM=1 RECLAIM_INTERVAL=30 HOST_MOUNTS= X86=1
+ENGINE=docker HOSTNAME=lwm REPORT_ORDER=2 RECLAIM=1 RECLAIM_INTERVAL=30 HOST_MOUNTS= X86=0
 [ -f /run/lwm/config/guest.env ] && . /run/lwm/config/guest.env
 
 echo "$HOSTNAME" > /proc/sys/kernel/hostname; echo "$HOSTNAME" > /etc/hostname
@@ -57,8 +57,9 @@ if [ "$RECLAIM" = 1 ]; then
      echo 1 > /proc/sys/vm/compact_memory; done) > /dev/null 2>&1 &
 fi
 
-# x86 programs run through FEX. F makes the kernel open FEX now and keep it open, so
-# it works in every container, however deeply nested, with nothing mounted into it.
+# x86 programs run through FEX, if lwm was built with its x86-emulation feature.
+# F makes the kernel open FEX now and keep it open, so it works in every container,
+# however deeply nested, with nothing mounted into it.
 # Magic and mask are from FEX's Data/binfmts.
 if [ "$X86" != 0 ]; then
   FEX=/usr/lib/lwm/fex FEX_FLAGS=POCF
