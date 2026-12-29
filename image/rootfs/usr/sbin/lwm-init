@@ -45,6 +45,8 @@ case "$old$(cat /etc/lwm-managed 2>/dev/null)" in *ca-trust*)
 
 # engine state goes straight on ext4 (overlay2 can't sit on the overlay root)
 for d in docker containers; do mkdir -p /data/$d /var/lib/$d; mount --bind /data/$d /var/lib/$d; done
+# so does /var/tmp: podman mounts an overlay there over each build's context
+mkdir -p /data/vartmp; chmod 1777 /data/vartmp; mount --bind /data/vartmp /var/tmp
 
 # memory: report freed pages in small blocks; proactively reclaim and compact
 [ -w /sys/module/page_reporting/parameters/page_reporting_order ] && \
