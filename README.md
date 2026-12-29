@@ -1,4 +1,9 @@
-# lwm
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/wordmark-dark.svg">
+    <img alt="lwm" src="assets/wordmark.svg" height="96">
+  </picture>
+</h1>
 
 A lightweight Docker/Podman machine for Apple Silicon Macs. One Rust binary
 with [libkrun](https://github.com/containers/libkrun) linked in, plus a small

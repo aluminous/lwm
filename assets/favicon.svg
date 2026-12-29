@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200" fill="none" role="img" aria-label="lwm">
+  <style>.s{stroke:#17324A}.f{fill:#17324A}@media(prefers-color-scheme:dark){.s{stroke:#BFE3F5}.f{fill:#BFE3F5}}</style>
+  <path d="M80 118 66 156M120 118l14 38" class="s" stroke-width="13"/>
+  <rect x="46" y="146" width="108" height="52" rx="9" class="f"/>
+  <path fill="#E8352B" d="M100 2c41 0 66 28 66 60 0 33-29 54-46 62H80c-17-8-46-29-46-62C34 30 59 2 100 2z"/>
+</svg>
