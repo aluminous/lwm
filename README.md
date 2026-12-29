@@ -56,8 +56,8 @@ the `krun-lite` notes this project grew out of.
 | `lwm rm [NAME]` | delete a machine and its data |
 
 Settings live in `~/.local/share/lwm/machines/NAME/config.toml` (or under
-`$LWM_HOME`): CPUs, memory, mounts, DAX window size, registries, and the
-memory-return knobs. They apply on the next start.
+`$LWM_HOME`): CPUs, memory, mounts, DAX window size, x86 emulation, registries,
+and the memory-return knobs. They apply on the next start.
 
 ## Pulling images behind a custom CA
 
@@ -133,6 +133,29 @@ The CA certificates go into the VM's system trust store. Images you build and
 containers you run keep their own trust stores. That includes kind's nodes,
 which also need their own mirror settings (`containerdConfigPatches`).
 
+## amd64 images
+
+x86 images run through [FEX](https://github.com/FEX-Emu/FEX), which is part of
+the guest image:
+
+```sh
+docker run --rm --platform linux/amd64 alpine uname -m    # x86_64
+docker build --platform linux/amd64 .
+```
+
+The kernel opens FEX once at boot and uses that copy everywhere, so nothing is
+mounted into containers. That covers nested ones too, such as an amd64 container
+or build in a docker-in-docker pod on kind.
+
+x86 programs expect stricter memory ordering than Arm gives them. A small kernel
+module, `lwm_tso`, turns on Apple Silicon's x86 ordering for the emulated threads
+only. Without it, FEX orders memory in software, which is slower.
+
+32-bit x86 (`linux/386`) images work too.
+
+To turn emulation off, set `x86_emulation = false` in `config.toml` and restart
+the machine.
+
 ## Tested with
 
 - `docker run --rm -it -p 8080:80 ...`: tty, exit status, cleanup and the port
@@ -177,6 +200,27 @@ The image contains Fedora packages: the kernel, moby-engine, podman and
 their dependencies. Their sources are Fedora's SRPMs for the versions recorded
 in `lwm.json`.
 
+It also contains two programs built from source by `image/build.sh`:
+
+- FEX (MIT), from the release pinned in `image/fex/build.sh` plus these patches
+  in `image/fex`:
+  - `standalone.patch` makes FEX one static file that runs without its helper
+    server and leaves no files in containers, keeps setuid programs safe from
+    their caller's settings, and fixes a crash in 32-bit Alpine.
+  - `sigreturn.patch` stops signals from overwriting a program's stack. It's
+    [an open upstream fix](https://github.com/FEX-Emu/FEX/pull/6263).
+  - `smc-mirrors.patch` stops FEX from running old code after a program changes
+    it through a second mapping, which crashed the .NET SDK.
+  - `signal-safepoints.patch` delivers signals only where the program's state is
+    consistent, and applies what the handler changes. Without it,
+    [Go](https://github.com/FEX-Emu/FEX/issues/5810) and multithreaded .NET
+    programs crash.
+
+  To update FEX, change the pin, drop the patches that upstream has taken, check
+  that the others still apply, rebuild the image, and run `image/fex/test/run.sh`
+  against a machine that uses it.
+- `lwm_tso` (GPL-2.0), from `image/tso`, built for the image's kernel.
+
 ## libkrun
 
 lwm uses libkrun 2.0.0 from crates.io. One change to its device crate is
@@ -188,4 +232,5 @@ muxer in libkrun 1.x, so lwm connects only after the guest reports it is up.
 
 ## License
 
-Apache-2.0. `vendor/krun-devices` is libkrun code (Apache-2.0).
+Apache-2.0. `vendor/krun-devices` is libkrun code (Apache-2.0). The kernel module
+in `image/tso` is GPL-2.0. The patches in `image/fex` change FEX, which is MIT.

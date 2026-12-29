@@ -1,0 +1,111 @@
+FEX write-protects the writable mappings of a page when it translates code from it, but missed mappings
+that become writable later, and then ran the old code. .NET writes its JIT code through such mappings
+(DOTNET_EnableWriteXorExecute), so its SDK crashed.
+
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.h b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.h
+index d720866..dd446f0 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.h
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.h
+@@ -267,6 +267,9 @@ public:
+     }
+   }
+ 
++  // Drops code translated from other mappings of the memory in this range, if this range can now be used to change it.
++  void InvalidateMirrorsIfWritable(FEXCore::Core::InternalThreadState* Thread, uint64_t Base, uint64_t Length);
++
+   void InvalidateCodeRangeIfNecessaryOnRemap(FEXCore::Core::InternalThreadState* Thread, uint64_t OldAddress, uint64_t NewAddress,
+                                              size_t OldSize, size_t NewSize) {
+     if (SMCChecks != FEXCore::Config::CONFIG_SMC_NONE) {
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
+index 1dad7c8..18300b0 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
+@@ -200,6 +200,52 @@ void SyscallHandler::InvalidateGuestCodeRange(FEXCore::Core::InternalThreadState
+   InvalidateCodeRangeIfNecessary(Thread, Start, Length, false);
+ }
+ 
++// MarkGuestExecutableRange write-protects the writable mirrors that exist when code is translated. A mirror that becomes
++// writable later isn't protected, so writes through it wouldn't be noticed.
++void SyscallHandler::InvalidateMirrorsIfWritable(FEXCore::Core::InternalThreadState* Thread, uint64_t Base, uint64_t Length) {
++  if (SMCChecks != FEXCore::Config::CONFIG_SMC_MTRACK || !Thread) {
++    return;
++  }
++
++  Base &= FEXCore::Utils::FEX_PAGE_MASK;
++  const auto Top = FEXCore::AlignUp(Base + Length, FEXCore::Utils::FEX_PAGE_SIZE);
++  const bool ReadImpliesExec = FEX::HLE::ThreadManager::GetStateObjectFromFEXCoreThread(Thread)->persona & READ_IMPLIES_EXEC;
++  fextl::vector<std::pair<uint64_t, uint64_t>> Ranges;
++
++  {
++    auto lk = FEXCore::GuardSignalDeferringSection<std::shared_lock>(VMATracking.Mutex, Thread);
++
++    auto Mapping = VMATracking.VMAs.lower_bound(Top);
++    while (Mapping != VMATracking.VMAs.begin()) {
++      Mapping--;
++      const auto& Entry = Mapping->second;
++      if (Mapping->first + Entry.Length <= Base) {
++        break;
++      }
++      if (!Entry.Flags.Shared || !Entry.Prot.Writable || !Entry.Resource) {
++        continue;
++      }
++
++      const auto Start = std::max(Mapping->first, Base);
++      const auto OffsetBase = Start - Mapping->first + Entry.Offset;
++      const auto OffsetTop = OffsetBase + std::min(Mapping->first + Entry.Length, Top) - Start;
++
++      for (auto VMA = Entry.Resource->FirstVMA; VMA; VMA = VMA->ResourceNextVMA) {
++        const auto MirrorBase = std::max<uint64_t>(VMA->Offset, OffsetBase);
++        const auto MirrorTop = std::min<uint64_t>(VMA->Offset + VMA->Length, OffsetTop);
++        const bool Executable = VMA->Prot.Executable || (ReadImpliesExec && VMA->Prot.Readable);
++        if (VMA != &Entry && Executable && MirrorBase < MirrorTop) {
++          Ranges.emplace_back(MirrorBase - VMA->Offset + VMA->Base, MirrorTop - MirrorBase);
++        }
++      }
++    }
++  }
++
++  for (const auto& [Start, Size] : Ranges) {
++    TM.InvalidateGuestCodeRange(Thread, Start, Size);
++  }
++}
++
+ static FEXCore::ExecutableFileSectionInfo BuildSectionInfo(const VMATracking::MappedResource& Resource, uint64_t Base, uint64_t Size) {
+   return FEXCore::ExecutableFileSectionInfo {*Resource.MappedFile, Resource.FirstVMA->Base, Base, Base + Size};
+ }
+@@ -338,6 +384,9 @@ void* SyscallHandler::GuestMmap(bool Is64Bit, FEXCore::Core::InternalThreadState
+   }
+ 
+   InvalidateCodeRangeIfNecessary(Thread, Result, Size, PendingResourceDeletion);
++  if ((flags & MAP_SHARED) && (prot & PROT_WRITE)) {
++    InvalidateMirrorsIfWritable(Thread, Result, Size);
++  }
+ 
+   if (LateMetadata) {
+     auto CodeInvalidationlk = FEXCore::GuardSignalDeferringSectionWithFallback(CTX->GetCodeInvalidationMutex(), Thread);
+@@ -411,6 +460,7 @@ uint64_t SyscallHandler::GuestMremap(bool Is64Bit, FEXCore::Core::InternalThread
+   }
+ 
+   InvalidateCodeRangeIfNecessaryOnRemap(Thread, reinterpret_cast<uint64_t>(old_address), Result, old_size, new_size);
++  InvalidateMirrorsIfWritable(Thread, Result, new_size);
+   return Result;
+ }
+ 
+@@ -486,6 +536,9 @@ uint64_t SyscallHandler::GuestMprotect(FEXCore::Core::InternalThreadState* Threa
+   }
+ 
+   InvalidateCodeRangeIfNecessary(Thread, reinterpret_cast<uint64_t>(addr), len, false);
++  if (prot & PROT_WRITE) {
++    InvalidateMirrorsIfWritable(Thread, reinterpret_cast<uint64_t>(addr), len);
++  }
+ 
+   // Prepare for delayed code cache load after ld/Wine is done applying relocations.
+   // Hooking into mprotect is a reliable heuristic that matches behavior of ld (for ELF) and Wine (for PE).
+@@ -552,6 +605,7 @@ uint64_t SyscallHandler::GuestShmat(bool Is64Bit, FEXCore::Core::InternalThreadS
+   }
+ 
+   InvalidateCodeRangeIfNecessary(Thread, Result, Length, PendingResourceDeletion);
++  InvalidateMirrorsIfWritable(Thread, Result, Length);
+   return Result;
+ }
+ 

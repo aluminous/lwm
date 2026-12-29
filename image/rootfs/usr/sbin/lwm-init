@@ -18,7 +18,7 @@ done
 
 mkdir -p /run/lwm/config
 mount -t virtiofs -o ro lwm-config /run/lwm/config 2>/dev/null
-ENGINE=docker HOSTNAME=lwm REPORT_ORDER=2 RECLAIM=1 RECLAIM_INTERVAL=30 HOST_MOUNTS=
+ENGINE=docker HOSTNAME=lwm REPORT_ORDER=2 RECLAIM=1 RECLAIM_INTERVAL=30 HOST_MOUNTS= X86=1
 [ -f /run/lwm/config/guest.env ] && . /run/lwm/config/guest.env
 
 echo "$HOSTNAME" > /proc/sys/kernel/hostname; echo "$HOSTNAME" > /etc/hostname
@@ -53,6 +53,23 @@ if [ "$RECLAIM" = 1 ]; then
   echo 100 > /proc/sys/vm/compaction_proactiveness
   (while :; do sleep "$RECLAIM_INTERVAL"; echo 64G > /sys/fs/cgroup/memory.reclaim 2>/dev/null
      echo 1 > /proc/sys/vm/compact_memory; done) > /dev/null 2>&1 &
+fi
+
+# x86 programs run through FEX. F makes the kernel open FEX now and keep it open, so
+# it works in every container, however deeply nested, with nothing mounted into it.
+# Magic and mask are from FEX's Data/binfmts.
+if [ "$X86" != 0 ]; then
+  FEX=/usr/lib/lwm/fex FEX_FLAGS=POCF
+  FEX_MASK='\xff\xff\xff\xff\xff\xfe\xfe\x00\x00\x00\x00\xff\xff\xff\xff\xff\xfe\xff\xff\xff'
+  modprobe -q lwm_tso || log "lwm_tso didn't load; x86 programs will run slower"
+  modprobe -q binfmt_misc
+  mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc
+  register() { # name, ELF class, ELF machine
+    printf '%s' ":$1:M:0:\\x7fELF\\x$2\\x01\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x02\\x00\\x$3\\x00:$FEX_MASK:$FEX:$FEX_FLAGS" \
+      2>/dev/null > /proc/sys/fs/binfmt_misc/register || log "registering $1 failed"
+  }
+  register FEX-x86_64 02 3e
+  register FEX-x86 01 03
 fi
 
 case "$ENGINE" in

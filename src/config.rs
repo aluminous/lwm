@@ -18,6 +18,9 @@ pub struct Config {
     /// Download newer images for `image` in the background; the next start uses them.
     #[serde(default = "default_true")]
     pub auto_upgrade: bool,
+    /// Run x86 (amd64 and i386) programs and images through FEX.
+    #[serde(default = "default_true")]
+    pub x86_emulation: bool,
     /// Host directories shared into the guest at the same path.
     #[serde(default = "default_mounts")]
     pub mounts: Vec<Mount>,
@@ -105,6 +108,7 @@ impl Config {
             image: image.into(),
             image_id: image_id.into(),
             auto_upgrade: true,
+            x86_emulation: true,
             mounts: default_mounts(),
             dax_mib: default_dax(),
             memory: MemoryConfig::default(),
@@ -138,12 +142,13 @@ impl Config {
             .map(|(i, m)| format!("m{i}:{}", m.host))
             .collect();
         format!(
-            "ENGINE={}\nHOSTNAME=lwm-{}\nREPORT_ORDER={}\nRECLAIM={}\nRECLAIM_INTERVAL={}\nHOST_MOUNTS=\"{}\"\n",
+            "ENGINE={}\nHOSTNAME=lwm-{}\nREPORT_ORDER={}\nRECLAIM={}\nRECLAIM_INTERVAL={}\nX86={}\nHOST_MOUNTS=\"{}\"\n",
             self.engine,
             name,
             self.memory.report_order,
             if self.memory.reclaim { 1 } else { 0 },
             self.memory.reclaim_interval,
+            if self.x86_emulation { 1 } else { 0 },
             mounts.join(" ")
         )
     }
@@ -245,4 +250,38 @@ pub fn list_machines() -> Vec<String> {
         .unwrap_or_default();
     v.sort();
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg() -> Config {
+        Config::new(2, 2048, 20, "docker", "example.com/image:latest", "id")
+    }
+
+    #[test]
+    fn x86_emulation_is_on_by_default() {
+        let c = cfg();
+        assert!(c.x86_emulation);
+        assert!(c.guest_env("m").contains("\nX86=1\n"));
+    }
+
+    #[test]
+    fn x86_emulation_can_be_turned_off() {
+        let s = toml::to_string_pretty(&cfg()).unwrap();
+        let c: Config = toml::from_str(&s.replace("x86_emulation = true", "x86_emulation = false")).unwrap();
+        assert!(!c.x86_emulation);
+        assert!(c.guest_env("m").contains("\nX86=0\n"));
+    }
+
+    #[test]
+    fn configs_without_x86_emulation_turn_it_on() {
+        let s = toml::to_string_pretty(&cfg()).unwrap();
+        let old = s.replace("x86_emulation = true\n", "");
+        assert_ne!(old, s);
+        let c: Config = toml::from_str(&old).unwrap();
+        assert!(c.x86_emulation);
+        assert!(c.guest_env("m").contains("\nX86=1\n"));
+    }
 }

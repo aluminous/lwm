@@ -1,0 +1,182 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 138d7ff..0b30a00 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -12,6 +12,10 @@ option(ENABLE_CLANG_THUNKS "Build thunks with clang" TRUE)
+ option(BUILD_FEXCONFIG "Build FEXConfig" TRUE)
+ option(ENABLE_IWYU "Enable the Include What You Use sanitizer" FALSE)
+ option(ENABLE_LTO "Enable LTO with compilation" TRUE)
++option(ENABLE_STANDALONE "Build a static FEX that runs without FEXServer, for binfmt_misc's F flag" FALSE)
++if (ENABLE_STANDALONE)
++  add_compile_definitions(FEX_STANDALONE=1)
++endif()
+ option(ENABLE_COVERAGE "Enable Code Coverage" FALSE)
+ set(USE_LINKER "" CACHE STRING "Path to a custom linker program")
+ 
+diff --git a/Source/Common/Config.cpp b/Source/Common/Config.cpp
+index 48dfef6..8bebba0 100644
+--- a/Source/Common/Config.cpp
++++ b/Source/Common/Config.cpp
+@@ -21,6 +21,7 @@
+ #ifndef _WIN32
+ #include <linux/limits.h>
+ #include <pwd.h>
++#include <sys/auxv.h>
+ #endif
+ #include <optional>
+ #include <utility>
+@@ -488,6 +489,15 @@ void LoadConfig(fextl::string ProgramName, char** const envp, const PortableInfo
+   const bool IsPortable = PortableInfo.IsPortable;
+   FEX::Config::InitializeConfigs(PortableInfo);
+   FEXCore::Config::Initialize();
++#ifdef FEX_STANDALONE
++  // Don't read config files, or create their directories, in whatever container this runs in.
++  // FEX_* variables work, but a setuid program must not take options from its caller.
++  if (!getauxval(AT_SECURE)) {
++    FEXCore::Config::AddLayer(CreateEnvironmentLayer(envp));
++  }
++  FEXCore::Config::Load();
++  return;
++#endif
+   if (!IsPortable) {
+     FEXCore::Config::AddLayer(CreateGlobalMainLayer());
+   }
+diff --git a/Source/Common/FEXServerClient.cpp b/Source/Common/FEXServerClient.cpp
+index fb7425b..ef347b1 100644
+--- a/Source/Common/FEXServerClient.cpp
++++ b/Source/Common/FEXServerClient.cpp
+@@ -245,6 +245,10 @@ void UnlinkServerSocketPath() {
+ }
+ 
+ bool SetupClient(std::string_view InterpreterPath) {
++#ifdef FEX_STANDALONE
++  // No FEXServer: it only serves squashfs root filesystems, logs and code caches.
++  return true;
++#endif
+   ServerFD = FEXServerClient::ConnectToAndStartServer(InterpreterPath);
+   if (ServerFD == -1) {
+     return false;
+diff --git a/Source/Tools/FEXInterpreter/CMakeLists.txt b/Source/Tools/FEXInterpreter/CMakeLists.txt
+index 9e15947..9cfc56d 100644
+--- a/Source/Tools/FEXInterpreter/CMakeLists.txt
++++ b/Source/Tools/FEXInterpreter/CMakeLists.txt
+@@ -22,6 +22,11 @@ set_target_properties(FEX PROPERTIES
+ target_include_directories(FEX PRIVATE ${CMAKE_BINARY_DIR}/generated)
+ 
+ target_link_libraries(FEX PRIVATE ${LIBS})
++if (ENABLE_STANDALONE)
++  # Fixed address above the 47 bits that x86-64 programs can use
++  set_target_properties(FEX PROPERTIES POSITION_INDEPENDENT_CODE OFF)
++  target_link_options(FEX PRIVATE -static -Wl,-Ttext-segment=0xfff000000000)
++endif()
+ 
+ target_compile_options(FEX PRIVATE ${FEX_TUNE_COMPILE_FLAGS})
+ 
+diff --git a/Source/Tools/FEXInterpreter/ELFCodeLoader.h b/Source/Tools/FEXInterpreter/ELFCodeLoader.h
+index 5850c83..d8e2b2c 100644
+--- a/Source/Tools/FEXInterpreter/ELFCodeLoader.h
++++ b/Source/Tools/FEXInterpreter/ELFCodeLoader.h
+@@ -665,6 +665,8 @@ public:
+         };
+         memcpy(VSyscallPage, VSyscallCode, sizeof(VSyscallCode));
+         mprotect(VSyscallPage, FEXCore::Utils::FEX_PAGE_SIZE, PROT_READ);
++        // FEX refuses to run code from a page that isn't tracked as executable (musl calls this one)
++        Handler->AddVirtualPage(Thread, reinterpret_cast<uint64_t>(VSyscallPage), FEXCore::Utils::FEX_PAGE_SIZE, PROT_READ | PROT_EXEC);
+         VSyscallEntry = reinterpret_cast<uint64_t>(VSyscallPage);
+       }
+ 
+diff --git a/Source/Tools/FEXInterpreter/FEXInterpreter.cpp b/Source/Tools/FEXInterpreter/FEXInterpreter.cpp
+index dd2c183..010be10 100644
+--- a/Source/Tools/FEXInterpreter/FEXInterpreter.cpp
++++ b/Source/Tools/FEXInterpreter/FEXInterpreter.cpp
+@@ -394,6 +394,19 @@ int main(int argc, char** argv, char** const envp) {
+   FEXCore::Allocator::GLIBCScopedFault GLIBFaultScope;
+ 
+   const bool ExecutedWithFD = getauxval(AT_EXECFD) != 0;
++#ifdef FEX_STANDALONE
++  if (getauxval(AT_SECURE)) {
++    // A setuid program: run only the file the kernel checked, not one the caller names. With stdin
++    // closed the kernel's FD is 0, which FEX takes for none and would reopen the path instead.
++    if (!ExecutedWithFD) {
++      fextl::fmt::print(stderr, "FEX: can't run a setuid program with stdin closed\n");
++      return -ENOEXEC;
++    }
++    for (auto Env : {"FEX_EXECVEFD", "FEX_EXECVEFD_PATH", "FEX_SECCOMPFD", "FEX_PORTABLE"}) {
++      unsetenv(Env);
++    }
++  }
++#endif
+   const auto PortableInfo = FEX::ReadPortabilityInformation();
+   const bool InterpreterInstalled = QueryInterpreterInstalled(ExecutedWithFD, PortableInfo);
+ 
+@@ -590,7 +603,9 @@ int main(int argc, char** argv, char** const envp) {
+   if (FEX::Logging::OutputFD > 2) {
+     SyscallHandler->FM.TrackFEXFD(FEX::Logging::OutputFD);
+   }
+-  SyscallHandler->FM.TrackFEXFD(FEXServerClient::GetServerFD());
++  if (FEXServerClient::GetServerFD() != -1) {
++    SyscallHandler->FM.TrackFEXFD(FEXServerClient::GetServerFD());
++  }
+   if (FEX::Logging::FEXServer::FEXServerFD != -1) {
+     SyscallHandler->FM.TrackFEXFD(FEX::Logging::FEXServer::FEXServerFD);
+   }
+@@ -629,7 +644,7 @@ int main(int argc, char** argv, char** const envp) {
+ 
+   SyscallHandler->DefaultProgramBreak(BRKInfo.Base, BRKInfo.Size);
+ 
+-  if (FEXCore::Config::Get_ENABLECODECACHINGWIP()) {
++  if (FEXCore::Config::Get_ENABLECODECACHINGWIP() && FEXServerClient::GetServerFD() != -1) {
+     // Request code cache generation
+     FEXServerClient::PopulateCodeCache(FEXServerClient::GetServerFD(), Loader.GetMainElfFD(), FEXCore::Config::Get_MULTIBLOCK());
+ 
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/FileManagement.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/FileManagement.cpp
+index 7172460..2550cc5 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/FileManagement.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/FileManagement.cpp
+@@ -189,6 +189,7 @@ void FileManager::LoadThunkDatabase(fextl::unordered_map<fextl::string, ThunkDBO
+ 
+ FileManager::FileManager(FEXCore::Context::Context* ctx)
+   : EmuFD {ctx} {
++#ifndef FEX_STANDALONE // A static FEX can't load thunks
+   const auto& ThunkConfigFile = ThunkConfig();
+ 
+   // We try to load ThunksDB from:
+@@ -229,6 +230,7 @@ FileManager::FileManager(FEXCore::Context::Context* ctx)
+   if (AppConfig) {
+     ConfigPaths.emplace_back(AppConfig);
+   }
++#endif
+ 
+   if (!LDPath().empty()) {
+     RootFSFD = open(LDPath().c_str(), O_DIRECTORY | O_PATH | O_CLOEXEC);
+@@ -240,6 +242,7 @@ FileManager::FileManager(FEXCore::Context::Context* ctx)
+   }
+ 
+   fextl::unordered_map<fextl::string, ThunkDBObject> ThunkDB;
++#ifndef FEX_STANDALONE
+   LoadThunkDatabase(ThunkDB, true);
+   LoadThunkDatabase(ThunkDB, false);
+ 
+@@ -270,6 +273,7 @@ FileManager::FileManager(FEXCore::Context::Context* ctx)
+       }
+     }
+   }
++#endif
+ 
+   // Now that we loaded the thunks object, walk through and ensure dependencies are enabled as well
+   auto ThunkGuestPath = ThunkGuestLibs();
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
+index 94bdd37..1dad7c8 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
+@@ -435,6 +435,10 @@ void SyscallHandler::TriggerGuestLibWrapperCodeCacheLoad(FEXCore::Core::Internal
+ }
+ 
+ int SyscallHandler::OpenCodeMapFile() {
++  if (FEXServerClient::GetServerFD() == -1) {
++    return -1;
++  }
++
+   // Query from FEXServer whether this is the first instance of this executable; if it is, also enable code dumping!
+   FEX_CONFIG_OPT(RootFSPath, ROOTFS);
+   FEX_CONFIG_OPT(Multiblock, MULTIBLOCK);
