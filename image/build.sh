@@ -20,7 +20,9 @@ dnf -y -q install --setopt=install_weak_deps=False busybox cpio gzip zstd kmod e
 # root filesystem
 [ -x $R/usr/bin/dockerd ] || dnf -y --installroot=$R --releasever=45 --use-host-config --setopt=install_weak_deps=False install \
   kernel-core kernel-modules-core kernel-modules moby-engine podman iproute iptables-nft socat procps-ng util-linux-core \
-  bash coreutils kmod findutils grep gawk e2fsprogs ca-certificates
+  bash coreutils kmod findutils grep gawk e2fsprogs ca-certificates tzdata
+# a root cached before tzdata was in that list
+[ -d $R/usr/share/zoneinfo ] || dnf -y --installroot=$R --releasever=45 --use-host-config --setopt=install_weak_deps=False install tzdata
 KV=$(ls $R/usr/lib/modules | grep -v 16k | head -1); echo "kernel $KV"
 (cd $SRC/rootfs && find . -type f) | while read -r f; do m=644; [ -x "$SRC/rootfs/$f" ] && m=755; install -D -m$m "$SRC/rootfs/$f" "$R/$f"; done
 mkdir -p $R/data $R/lower $R/Users $R/Volumes $R/private

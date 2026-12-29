@@ -1,0 +1,13 @@
+#!/bin/bash
+# Set the VM's timezone: timezone NAME (e.g. Asia/Seoul). Run at boot and by the host.
+set -e
+if [ ! -f "/usr/share/zoneinfo/$1" ]; then
+  echo "unknown timezone: $1" >&2
+  exit 1
+fi
+# Docker creates an empty directory where the source of a bind mount is missing
+for f in /etc/localtime /etc/timezone; do
+  if [ -d "$f" ]; then rmdir "$f"; fi
+done
+ln -sfn "../usr/share/zoneinfo/$1" /etc/localtime
+echo "$1" > /etc/timezone

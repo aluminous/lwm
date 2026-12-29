@@ -22,6 +22,9 @@ pub struct Config {
     #[cfg(feature = "x86-emulation")]
     #[serde(default = "default_true")]
     pub x86_emulation: bool,
+    /// "local" follows the Mac; otherwise an IANA name such as "UTC" or "Europe/Paris".
+    #[serde(default = "default_timezone")]
+    pub timezone: String,
     /// Host directories shared into the guest at the same path.
     #[serde(default = "default_mounts")]
     pub mounts: Vec<Mount>,
@@ -92,11 +95,30 @@ fn default_mounts() -> Vec<Mount> {
 fn default_true() -> bool {
     true
 }
+fn default_timezone() -> String {
+    "local".into()
+}
 fn default_dax() -> u64 {
     512
 }
 fn default_log_level() -> u32 {
     3
+}
+
+/// Whether `s` looks like an IANA timezone name. Strict because it reaches a guest shell.
+fn valid_timezone(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_+-/".contains(&b))
+        && !s.starts_with('/')
+        && !s.ends_with('/')
+        && !s.contains("//")
+}
+
+/// The timezone name in the target of macOS's /etc/localtime symlink,
+/// e.g. /var/db/timezone/zoneinfo/Asia/Seoul.
+fn timezone_from_path(path: &str) -> Option<&str> {
+    let (_, name) = path.split_once("/zoneinfo/")?;
+    valid_timezone(name).then_some(name)
 }
 
 impl Config {
@@ -111,6 +133,7 @@ impl Config {
             auto_upgrade: true,
             #[cfg(feature = "x86-emulation")]
             x86_emulation: true,
+            timezone: default_timezone(),
             mounts: default_mounts(),
             dax_mib: default_dax(),
             memory: MemoryConfig::default(),
@@ -126,6 +149,9 @@ impl Config {
         let c: Config = toml::from_str(&s).with_context(|| format!("parsing {}", path.display()))?;
         if c.engine != "docker" && c.engine != "podman" {
             bail!("engine must be docker or podman, not {:?}", c.engine);
+        }
+        if !valid_timezone(&c.timezone) {
+            bail!("timezone must be \"local\" or a name such as \"UTC\" or \"Europe/Paris\", not {:?}", c.timezone);
         }
         Ok(c)
     }
@@ -144,8 +170,18 @@ impl Config {
         false
     }
 
+    /// The timezone the guest should be in now; None if the Mac's can't be determined.
+    pub fn effective_timezone(&self) -> Option<String> {
+        if self.timezone != "local" {
+            return Some(self.timezone.clone());
+        }
+        let target = std::fs::read_link("/etc/localtime").ok()?;
+        timezone_from_path(target.to_str()?).map(String::from)
+    }
+
     /// The settings the guest reads at boot (sourced by /sbin/lwm-init).
-    pub fn guest_env(&self, name: &str) -> String {
+    /// `timezone` is the effective one; the caller keeps it to notice later changes.
+    pub fn guest_env(&self, name: &str, timezone: Option<&str>) -> String {
         let mounts: Vec<String> = self
             .mounts
             .iter()
@@ -153,13 +189,14 @@ impl Config {
             .map(|(i, m)| format!("m{i}:{}", m.host))
             .collect();
         format!(
-            "ENGINE={}\nHOSTNAME=lwm-{}\nREPORT_ORDER={}\nRECLAIM={}\nRECLAIM_INTERVAL={}\nX86={}\nHOST_MOUNTS=\"{}\"\n",
+            "ENGINE={}\nHOSTNAME=lwm-{}\nREPORT_ORDER={}\nRECLAIM={}\nRECLAIM_INTERVAL={}\nX86={}\nTIMEZONE={}\nHOST_MOUNTS=\"{}\"\n",
             self.engine,
             name,
             self.memory.report_order,
             if self.memory.reclaim { 1 } else { 0 },
             self.memory.reclaim_interval,
             if self.x86() { 1 } else { 0 },
+            timezone.unwrap_or_default(),
             mounts.join(" ")
         )
     }
@@ -276,7 +313,7 @@ mod tests {
     fn x86_emulation_is_on_by_default() {
         let c = cfg();
         assert!(c.x86_emulation);
-        assert!(c.guest_env("m").contains("\nX86=1\n"));
+        assert!(c.guest_env("m", None).contains("\nX86=1\n"));
     }
 
     #[cfg(feature = "x86-emulation")]
@@ -285,7 +322,7 @@ mod tests {
         let s = toml::to_string_pretty(&cfg()).unwrap();
         let c: Config = toml::from_str(&s.replace("x86_emulation = true", "x86_emulation = false")).unwrap();
         assert!(!c.x86_emulation);
-        assert!(c.guest_env("m").contains("\nX86=0\n"));
+        assert!(c.guest_env("m", None).contains("\nX86=0\n"));
     }
 
     #[cfg(feature = "x86-emulation")]
@@ -296,7 +333,56 @@ mod tests {
         assert_ne!(old, s);
         let c: Config = toml::from_str(&old).unwrap();
         assert!(c.x86_emulation);
-        assert!(c.guest_env("m").contains("\nX86=1\n"));
+        assert!(c.guest_env("m", None).contains("\nX86=1\n"));
+    }
+
+    #[test]
+    fn configs_without_timezone_follow_the_mac() {
+        let s = toml::to_string_pretty(&cfg()).unwrap();
+        let old = s.replace("timezone = \"local\"\n", "");
+        assert_ne!(old, s);
+        let c: Config = toml::from_str(&old).unwrap();
+        assert_eq!(c.timezone, "local");
+    }
+
+    #[test]
+    fn a_set_timezone_is_used_as_is() {
+        let c = Config { timezone: "Europe/Paris".into(), ..cfg() };
+        assert_eq!(c.effective_timezone().as_deref(), Some("Europe/Paris"));
+    }
+
+    #[test]
+    fn guest_env_has_the_timezone() {
+        assert!(cfg().guest_env("m", Some("Asia/Seoul")).contains("\nTIMEZONE=Asia/Seoul\n"));
+        assert!(cfg().guest_env("m", None).contains("\nTIMEZONE=\n"));
+    }
+
+    #[test]
+    fn timezone_names() {
+        for ok in ["UTC", "Europe/Paris", "America/Argentina/Buenos_Aires", "Etc/GMT+9", "America/Port-au-Prince"] {
+            assert!(valid_timezone(ok), "{ok}");
+        }
+        for bad in ["", "/UTC", "Europe/", "Europe//Paris", "../etc/passwd", "UTC;reboot", "$(reboot)", "a b", "UTC\n", "é"] {
+            assert!(!valid_timezone(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn timezone_from_localtime_link() {
+        assert_eq!(timezone_from_path("/var/db/timezone/zoneinfo/Asia/Seoul"), Some("Asia/Seoul"));
+        assert_eq!(timezone_from_path("/usr/share/zoneinfo/UTC"), Some("UTC"));
+        assert_eq!(timezone_from_path("/var/db/timezone/zoneinfo/"), None);
+        assert_eq!(timezone_from_path("/var/db/timezone/zoneinfo/a b"), None);
+        assert_eq!(timezone_from_path("/some/file"), None);
+    }
+
+    #[test]
+    fn load_rejects_a_bad_timezone() {
+        let path = std::env::temp_dir().join(format!("lwm-timezone-test-{}.toml", std::process::id()));
+        Config { timezone: "UTC; reboot".into(), ..cfg() }.save(&path).unwrap();
+        let r = Config::load(&path);
+        let _ = std::fs::remove_file(&path);
+        assert!(r.unwrap_err().to_string().contains("timezone must be"));
     }
 
     #[cfg(not(feature = "x86-emulation"))]
@@ -306,6 +392,6 @@ mod tests {
         assert!(!s.contains("x86_emulation"));
         // a config from an lwm built with the feature still loads
         let c: Config = toml::from_str(&format!("x86_emulation = true\n{s}")).unwrap();
-        assert!(c.guest_env("m").contains("\nX86=0\n"));
+        assert!(c.guest_env("m", None).contains("\nX86=0\n"));
     }
 }

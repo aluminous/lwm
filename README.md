@@ -61,8 +61,8 @@ the `krun-lite` notes this project grew out of.
 | `lwm rm [NAME]` | delete a machine and its data |
 
 Settings live in `~/.local/share/lwm/machines/NAME/config.toml` (or under
-`$LWM_HOME`): CPUs, memory, mounts, DAX window size, x86 emulation, registries,
-and the memory-return knobs. They apply on the next start.
+`$LWM_HOME`): CPUs, memory, mounts, DAX window size, x86 emulation, timezone,
+registries, and the memory-return knobs. They apply on the next start.
 
 ## Pulling images behind a custom CA
 
@@ -137,6 +137,21 @@ registry with both engines:
 The CA certificates go into the VM's system trust store. Images you build and
 containers you run keep their own trust stores. That includes kind's nodes,
 which also need their own mirror settings (`containerdConfigPatches`).
+
+## Timezone
+
+The VM uses the Mac's timezone and follows it while running, so it stays right
+when you travel. To pin it, set `timezone = "UTC"` (or another name, such as
+`"Europe/Paris"`) in `config.toml` and restart the machine.
+
+Containers start in UTC unless their image says otherwise. To give one the Mac's
+timezone, use any of these:
+
+```sh
+docker run -v /etc/localtime:/etc/localtime:ro ...
+docker run -e TZ=Asia/Seoul ...    # the image needs tzdata
+podman run --tz=local ...          # with --engine podman
+```
 
 ## amd64 images
 
