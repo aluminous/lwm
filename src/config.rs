@@ -25,6 +25,10 @@ pub struct Config {
     /// "local" follows the Mac; otherwise an IANA name such as "UTC" or "Europe/Paris".
     #[serde(default = "default_timezone")]
     pub timezone: String,
+    /// Trust the CAs that you or your administrator added to the Mac as trusted
+    /// (keychain, MDM) in the VM too.
+    #[serde(default = "default_true")]
+    pub trust_mac_certs: bool,
     /// Host directories shared into the guest at the same path.
     #[serde(default = "default_mounts")]
     pub mounts: Vec<Mount>,
@@ -134,6 +138,7 @@ impl Config {
             #[cfg(feature = "x86-emulation")]
             x86_emulation: true,
             timezone: default_timezone(),
+            trust_mac_certs: true,
             mounts: default_mounts(),
             dax_mib: default_dax(),
             memory: MemoryConfig::default(),
@@ -343,6 +348,23 @@ mod tests {
         assert_ne!(old, s);
         let c: Config = toml::from_str(&old).unwrap();
         assert_eq!(c.timezone, "local");
+    }
+
+    #[test]
+    fn configs_without_trust_mac_certs_turn_it_on() {
+        assert!(cfg().trust_mac_certs);
+        let s = toml::to_string_pretty(&cfg()).unwrap();
+        let old = s.replace("trust_mac_certs = true\n", "");
+        assert_ne!(old, s);
+        let c: Config = toml::from_str(&old).unwrap();
+        assert!(c.trust_mac_certs);
+    }
+
+    #[test]
+    fn trust_mac_certs_can_be_turned_off() {
+        let s = toml::to_string_pretty(&cfg()).unwrap();
+        let c: Config = toml::from_str(&s.replace("trust_mac_certs = true", "trust_mac_certs = false")).unwrap();
+        assert!(!c.trust_mac_certs);
     }
 
     #[test]

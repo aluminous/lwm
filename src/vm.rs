@@ -248,6 +248,8 @@ pub fn run(m: &Machine) -> Result<()> {
     let zone = cfg.effective_timezone();
     std::fs::write(m.guest_config_dir().join("guest.env"), cfg.guest_env(&m.name, zone.as_deref()))?;
     cfg.registries.write(&cfg.engine, &m.guest_config_dir().join("etc")).context("[registries] in config.toml")?;
+    // after registries, which clears etc; logged once the logger is running
+    let mac_certs = cfg.trust_mac_certs.then(|| crate::keychain::write(&m.guest_config_dir().join("etc")));
 
     // Block the stop signals in every thread; one thread waits for them.
     unsafe {
@@ -264,6 +266,11 @@ pub fn run(m: &Machine) -> Result<()> {
     start_gvproxy(m, &cfg)?;
 
     init_log(m, cfg.log_level)?;
+    match mac_certs {
+        Some(Ok(n)) if n > 0 => info!("trusting {n} CA certificates from the keychain in the VM"),
+        Some(Err(e)) => warn!("can't read the keychain's trusted CAs; the VM starts without them: {e:#}"),
+        _ => {}
+    }
 
     let cmdline = format!("{} lwm.image={}", img.meta.cmdline, cfg.image_id);
     let payload = Payload::load_external(&img.kernel(), img.kernel_format()?, Some(&img.initrd()), &cmdline)?;

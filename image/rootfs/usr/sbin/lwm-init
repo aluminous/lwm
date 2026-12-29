@@ -41,9 +41,13 @@ if [ -d /run/lwm/config/etc ]; then
   (cd /run/lwm/config/etc && find . -type f | sed 's|^\.|/etc|') > /etc/lwm-managed
   cp -R /run/lwm/config/etc/. /etc/
 fi
-# rebuild the trust store only when lwm's CA certificates changed (it takes a moment)
-case "$old$(cat /etc/lwm-managed 2>/dev/null)" in *ca-trust*)
-  update-ca-trust extract || log "update-ca-trust failed";; esac
+# rebuild the trust store only when lwm's CA certificates changed since the last
+# rebuild that worked (it takes a moment); the sum is empty when there are none
+sum=$(sha256sum /etc/pki/ca-trust/source/anchors/lwm-* 2>/dev/null)
+if [ "$sum" != "$(cat /etc/lwm-ca-sum 2>/dev/null)" ]; then
+  echo incomplete > /etc/lwm-ca-sum
+  if update-ca-trust extract; then echo "$sum" > /etc/lwm-ca-sum; else log "update-ca-trust failed"; fi
+fi
 
 # engine state goes straight on ext4 (overlay2 can't sit on the overlay root)
 for d in docker containers; do mkdir -p /data/$d /var/lib/$d; mount --bind /data/$d /var/lib/$d; done

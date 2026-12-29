@@ -862,10 +862,13 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "core-foundation",
  "env_logger",
  "libc",
  "libkrun",
  "log",
+ "security-framework",
+ "security-framework-sys",
  "serde",
  "serde_json",
  "sha2",

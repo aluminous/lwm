@@ -62,14 +62,16 @@ the `krun-lite` notes this project grew out of.
 
 Settings live in `~/.local/share/lwm/machines/NAME/config.toml` (or under
 `$LWM_HOME`): CPUs, memory, mounts, DAX window size, x86 emulation, timezone,
-registries, and the memory-return knobs. They apply on the next start.
+certificate trust, registries, and the memory-return knobs. They apply on the
+next start.
 
 ## Pulling images behind a custom CA
 
 `lwm init` and `lwm upgrade` trust the certificates macOS trusts, so a corporate
 root CA that is trusted in the keychain works for downloading guest images. To
-use a PEM bundle instead of the keychain, set `SSL_CERT_FILE`. This covers only
-lwm's own downloads; for the engine inside the VM, see
+use a PEM bundle instead of the keychain for these downloads, set `SSL_CERT_FILE`.
+The engine inside the VM trusts CAs added to the keychain too, but doesn't use
+`SSL_CERT_FILE`; see
 [Registries](#registries-ca-certificates-and-mirrors).
 
 ## Upgrades
@@ -106,12 +108,20 @@ with `lwm ports`, which lists published ports and the ones that failed.
 
 ## Registries: CA certificates and mirrors
 
-Add a `[registries]` table to the machine's `config.toml`, then restart the
-machine:
+CAs that you or your organization added to the Mac as trusted (set to "Always
+Trust" in the keychain, or installed by MDM) are trusted in the VM automatically.
+lwm reads them again at each start, so restart the machine after a change. Apple's
+built-in roots aren't copied; the VM has its own list. Neither are exceptions for a
+single site or app. To turn this off, set
+`trust_mac_certs = false` at the top level of `config.toml`.
+
+For everything else, add a `[registries]` table to the machine's `config.toml`,
+then restart the machine:
 
 ```toml
 [registries]
-# PEM files on the Mac, trusted by the engine (and curl etc.) in the VM
+# CAs that aren't in the keychain: PEM files on the Mac, trusted by the engine
+# (and curl etc.) in the VM
 ca_certs = ["~/certs/corp-root-ca.pem"]
 
 # plain HTTP, or a certificate that can't be verified
@@ -134,9 +144,9 @@ registry with both engines:
   covers Docker Hub.
 - **Podman** gets `/etc/containers/registries.conf.d/50-lwm.conf`.
 
-The CA certificates go into the VM's system trust store. Images you build and
-containers you run keep their own trust stores. That includes kind's nodes,
-which also need their own mirror settings (`containerdConfigPatches`).
+CA certificates from both sources go into the VM's system trust store. Images you
+build and containers you run keep their own trust stores. That includes kind's
+nodes, which also need their own mirror settings (`containerdConfigPatches`).
 
 ## Timezone
 

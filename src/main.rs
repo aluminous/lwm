@@ -3,6 +3,7 @@ mod forward;
 mod guest;
 mod http;
 mod image;
+mod keychain;
 mod registries;
 mod sign;
 mod status;
