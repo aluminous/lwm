@@ -1,0 +1,448 @@
+Hold asynchronous signals until the start of the next x86 block, or the next syscall. FEX delivered them
+anywhere in translated code, where registers, flags and RIP aren't consistent, and ignored changes that a
+handler made to registers unless it also changed RIP. That crashed Go, which preempts goroutines this way
+(https://github.com/FEX-Emu/FEX/issues/5810), and .NET, whose garbage collector updates the registers of
+the threads it interrupts. Every block now checks for held signals, which FEX could already do for gdb.
+
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index cce4d51..83e42c4 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -152,6 +152,7 @@ public:
+   uint64_t GetGuestBlockEntry(FEXCore::Core::InternalThreadState* Thread) override;
+ 
+   uint64_t RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) override;
++  uint32_t GetBlockStackSize(FEXCore::Core::InternalThreadState* Thread) override;
+   uint32_t ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, bool WasInJIT, const uint64_t* HostGPRs, uint64_t PSTATE) override;
+   void SetFlagsFromCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, uint32_t EFLAGS) override;
+ 
+@@ -349,7 +350,7 @@ public:
+     uint64_t TSCScale = 0;
+ 
+     // Used if the JIT needs to have its interrupt fault code emitted.
+-    bool NeedsPendingInterruptFaultCheck {false};
++    bool NeedsPendingInterruptFaultCheck {true};
+ 
+     FEX_CONFIG_OPT(Multiblock, MULTIBLOCK);
+     FEX_CONFIG_OPT(SingleStepConfig, SINGLESTEP);
+diff --git a/FEXCore/Source/Interface/Core/CPUBackend.h b/FEXCore/Source/Interface/Core/CPUBackend.h
+index 1d19bc1..461679b 100644
+--- a/FEXCore/Source/Interface/Core/CPUBackend.h
++++ b/FEXCore/Source/Interface/Core/CPUBackend.h
+@@ -92,10 +92,13 @@ namespace CPU {
+       // Shared-code modification spin-loop futex.
+       uint32_t SpinLockFutex;
+ 
++      // Host stack allocated for spill slots while in this block.
++      uint32_t StackSize;
++
+       // If this block represents a single guest instruction.
+       bool SingleInst;
+ 
+-      uint8_t _Pad[3];
++      uint8_t _Pad[7];
+     };
+ 
+     /**
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 9340b62..8c188da 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -142,6 +142,11 @@ bool ContextImpl::IsCurrentBlockSingleInst(FEXCore::Core::InternalThreadState* T
+   return InlineTail && InlineTail->SingleInst;
+ }
+ 
++uint32_t ContextImpl::GetBlockStackSize(FEXCore::Core::InternalThreadState* Thread) {
++  auto [_, InlineTail] = GetFrameBlockInfo(Thread->CurrentFrame);
++  return InlineTail ? InlineTail->StackSize : 0;
++}
++
+ uint64_t ContextImpl::GetGuestBlockEntry(FEXCore::Core::InternalThreadState* Thread) {
+   auto [_, InlineTail] = GetFrameBlockInfo(Thread->CurrentFrame);
+   return InlineTail ? InlineTail->RIP : 0;
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+index 1fb812a..9f8fae4 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -533,6 +533,18 @@ void Dispatcher::EmitDispatcher() {
+     LoadConstant(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r0, 0xFFFF);
+     str(ARMEmitter::XReg::x0, STATE, offsetof(FEXCore::Core::CpuStateFrame, InSyscallInfo));
+ 
++#ifndef _WIN32
++    // Deliver a signal that was held before this point now, since the syscall might block.
++    // From here on signals aren't held anymore.
++    constexpr size_t InterruptPageOffset =
++      offsetof(FEXCore::Core::InternalThreadState, InterruptFaultPage) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
++    if constexpr (InterruptPageOffset <= 32760) {
++      str(ARMEmitter::XReg::zr, STATE, InterruptPageOffset);
++    } else {
++      str(ARMEmitter::QReg::q0, STATE, InterruptPageOffset);
++    }
++#endif
++
+     ldr(ARMEmitter::XReg::x0, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.SyscallHandlerObj));
+     ldr(ARMEmitter::XReg::x3, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.SyscallHandlerFunc));
+     mov(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r1, STATE.R());
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index fa9c8c8..8f9b82d 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -777,17 +777,12 @@ void Arm64JITCore::EmitTFCheck() {
+ 
+ void Arm64JITCore::EmitSuspendInterruptCheck() {
+   if (CTX->Config.NeedsPendingInterruptFaultCheck) {
+-    // Trigger a fault if there are any pending interrupts
+-    // Used only for gdbserver at the moment
++    // Trigger a fault if there are any pending interrupts.
++    // A load is enough, the page has no permissions then. Stores are measurably slower with hardware TSO.
+     constexpr size_t InterruptPageOffset =
+       offsetof(FEXCore::Core::InternalThreadState, InterruptFaultPage) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+-    if constexpr (InterruptPageOffset <= 32760) {
+-      str(ARMEmitter::XReg::zr, STATE, InterruptPageOffset);
+-    } else {
+-      // Need to use vector 128-bit store for this range.
+-      // Doesn't matter which register we use to store.
+-      str(ARMEmitter::QReg::q0, STATE, InterruptPageOffset);
+-    }
++    static_assert(InterruptPageOffset <= 32760, "Out of range for the load");
++    ldr(ARMEmitter::XReg::zr, STATE, InterruptPageOffset);
+   }
+ 
+ #ifdef _WIN32
+@@ -821,8 +816,6 @@ void Arm64JITCore::EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool C
+       sub(ARMEmitter::Size::i64Bit, ARMEmitter::XReg::rsp, ARMEmitter::XReg::rsp, TMP1, ARMEmitter::ExtendedType::LSL_64, 0);
+     }
+   }
+-
+-  EmitSuspendInterruptCheck();
+ }
+ 
+ 
+@@ -952,9 +945,6 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+ 
+       // if there's a pending branch, and it is not fall-through
+       if (PendingTargetLabel && PendingTargetLabel != Target) {
+-        if (PendingTargetLabel->Backward.Location) {
+-          EmitSuspendInterruptCheck();
+-        }
+         b_OrRestart(PendingTargetLabel);
+         PendingTargetLabel = nullptr;
+       }
+@@ -987,6 +977,14 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+       PendingTargetLabel = nullptr;
+ 
+       BindOrRestart(Target);
++
++      // Asynchronous signals are held until they reach this check, see SignalDelegator::HandleGuestSignal.
++      // Here every guest register is in its static register and RIP is known. This isn't the case inside of a block,
++      // or in blocks that are only a part of an instruction, which have no guest offset.
++      if (BlockIROp->EntryPoint || BlockIROp->GuestEntryOffset != 0) {
++        DebugData->GuestOpcodes.push_back({BlockIROp->GuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
++        EmitSuspendInterruptCheck();
++      }
+     }
+ 
+     for (auto [CodeNode, IROp] : IR->GetCode(BlockNode)) {
+@@ -1008,9 +1006,6 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+ 
+   // Make sure last branch is generated. It certainly can't be eliminated here.
+   if (PendingTargetLabel) {
+-    if (PendingTargetLabel->Backward.Location) {
+-      EmitSuspendInterruptCheck();
+-    }
+     b_OrRestart(PendingTargetLabel);
+   }
+   PendingTargetLabel = nullptr;
+@@ -1057,6 +1052,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+     .RIP = Entry,
+     .GuestSize = Size,
+     .SpinLockFutex = 0,
++    .StackSize = SpillSlots * MaxSpillSlotSize,
+     .SingleInst = SingleInst,
+   };
+ 
+diff --git a/FEXCore/include/FEXCore/Core/Context.h b/FEXCore/include/FEXCore/Core/Context.h
+index 7e1d307..8dff0bd 100644
+--- a/FEXCore/include/FEXCore/Core/Context.h
++++ b/FEXCore/include/FEXCore/Core/Context.h
+@@ -86,6 +86,8 @@ public:
+   ///< State reconstruction helpers
+   ///< Reconstructs the guest RIP from the passed in thread context and related Host PC.
+   FEX_DEFAULT_VISIBILITY virtual uint64_t RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) = 0;
++  // Host stack that the current block has allocated. Leaving the block early has to free it.
++  FEX_DEFAULT_VISIBILITY virtual uint32_t GetBlockStackSize(FEXCore::Core::InternalThreadState* Thread) = 0;
+   /**
+    * @brief Reconstructs a compacted EFLAGS from FEX's internal EFLAG representation.
+    *
+diff --git a/Source/Tools/LinuxEmulation/ArchHelpers/MContext.h b/Source/Tools/LinuxEmulation/ArchHelpers/MContext.h
+index 02bb6bf..66e2847 100644
+--- a/Source/Tools/LinuxEmulation/ArchHelpers/MContext.h
++++ b/Source/Tools/LinuxEmulation/ArchHelpers/MContext.h
+@@ -20,6 +20,8 @@ namespace FEX::ArchHelpers::Context {
+ 
+ enum ContextFlags : uint32_t {
+   CONTEXT_FLAG_INJIT = (1U << 0),
++  // The signal was delivered at the start of a guest block, so all guest state in the signal frame can be restored.
++  CONTEXT_FLAG_FULL_RESTORE = (1U << 1),
+ };
+ 
+ #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
+@@ -45,6 +47,7 @@ struct X86ContextBackup {
+   // Guest state
+   int Signal;
+   uint32_t Flags;
++  uint32_t BlockStackSize;
+   uint64_t OriginalRIP;
+   uint64_t FPStateLocation;
+   uint64_t UContextLocation;
+@@ -72,6 +75,7 @@ struct ArmContextBackup {
+   // Guest state
+   int Signal;
+   uint32_t Flags;
++  uint32_t BlockStackSize;
+   uint64_t OriginalRIP;
+   uint64_t FPStateLocation;
+   uint64_t UContextLocation;
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
+index b70dcbb..8a55a44 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
+@@ -93,21 +93,47 @@ static uint64_t SigIsMember(GuestSAMask* Set, int Signal) {
+  * @name Signal frame setup
+  * @{ */
+ 
++static bool IsSynchronousSignal(int Signal) {
++  return Signal == SIGBUS || Signal == SIGFPE || Signal == SIGILL || Signal == SIGSEGV || Signal == SIGTRAP;
++}
++
++static void SetInterruptPageProtected(FEX::HLE::ThreadStateObject* ThreadObject, bool Protected) {
++  auto Page = &ThreadObject->Thread->InterruptFaultPage;
++  mprotect(reinterpret_cast<void*>(Page), sizeof(*Page), Protected ? PROT_NONE : PROT_READ | PROT_WRITE);
++  ThreadObject->SignalInfo.InterruptPageProtected = Protected;
++}
++
+ void SignalDelegator::HandleSignal(FEX::HLE::ThreadStateObject* Thread, int Signal, void* Info, void* UContext) {
+   // Let the host take first stab at handling the signal
+   if (!Thread) {
+     LogMan::Msg::AFmt("Thread {} has received a signal and hasn't registered itself with the delegate! Programming error!",
+                       FHU::Syscalls::gettid());
+   } else {
++    // The handlers can use signal-deferring sections. If a signal is being held, then the end of the section would fault,
++    // which isn't possible inside of a SIGSEGV handler. Unprotect the page until they are done.
++    const bool IsCheck = Signal == SIGSEGV && static_cast<siginfo_t*>(Info)->si_addr == reinterpret_cast<void*>(&Thread->Thread->InterruptFaultPage);
++    const bool SignalHeld = Thread->SignalInfo.InterruptPageProtected && !IsCheck;
++    if (SignalHeld) {
++      SetInterruptPageProtected(Thread, false);
++    }
++
+     SignalHandler& Handler = HostHandlers[Signal];
++    bool Handled = false;
+     for (auto& HandlerFunc : Handler.Handlers) {
+       if (HandlerFunc(Thread->Thread, Signal, Info, UContext)) {
+-        // If the host handler handled the fault then we can continue now
+-        return;
++        Handled = true;
++        break;
+       }
+     }
+ 
+-    if (Handler.FrontendHandler && Handler.FrontendHandler(Thread->Thread, Signal, Info, UContext)) {
++    Handled = Handled || (Handler.FrontendHandler && Handler.FrontendHandler(Thread->Thread, Signal, Info, UContext));
++
++    if (SignalHeld) {
++      SetInterruptPageProtected(Thread, true);
++    }
++
++    if (Handled) {
++      // If the host handler handled the fault then we can continue now
+       return;
+     }
+ 
+@@ -186,6 +212,7 @@ ArchHelpers::Context::ContextBackup* SignalDelegator::StoreThreadState(FEXCore::
+   ArchHelpers::Context::SetSp(ucontext, NewSP);
+ 
+   Context->Flags = 0;
++  Context->BlockStackSize = 0;
+   Context->FPStateLocation = 0;
+   Context->UContextLocation = 0;
+   Context->SigInfoLocation = 0;
+@@ -301,6 +328,8 @@ void SignalDelegator::RestoreThreadState(FEXCore::Core::InternalThreadState* Thr
+   }
+ }
+ 
++static bool IsAsyncSignal(const siginfo_t* Info, int Signal);
++
+ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadState* Thread, int Signal, void* info, void* ucontext,
+                                                   GuestSigAction* GuestAction, stack_t* GuestStack) {
+   auto ContextBackup = StoreThreadState(Thread, Signal, ucontext);
+@@ -336,6 +365,13 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
+     SpillSRA(Thread, ucontext, IgnoreMask);
+ 
+     ContextBackup->Flags |= ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_INJIT;
++    if (Frame->InSyscallInfo == 0) {
++      ContextBackup->BlockStackSize = CTX->GetBlockStackSize(Thread);
++      if (IsAsyncSignal(reinterpret_cast<siginfo_t*>(info), Signal)) {
++        // HandleGuestSignal has held this signal until the start of a block.
++        ContextBackup->Flags |= ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_FULL_RESTORE;
++      }
++    }
+   } else {
+     if (!IsAddressInDispatcher(OldPC)) {
+       // This is likely to cause issues but in some cases it isn't fatal
+@@ -451,7 +487,7 @@ bool SignalDelegator::HandleSIGILL(FEXCore::Core::InternalThreadState* Thread, i
+       // If we have more deferred frames to process then mprotect back to PROT_NONE.
+       // It will have been RW coming in to this sigreturn and now we need to remove permissions
+       // to ensure FEX trampolines back to the SIGSEGV deferred handler.
+-      mprotect(reinterpret_cast<void*>(&Thread->InterruptFaultPage), sizeof(Thread->InterruptFaultPage), PROT_NONE);
++      SetInterruptPageProtected(ThreadObject, true);
+     }
+     return true;
+   }
+@@ -631,13 +667,16 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
+   ucontext_t* _context = (ucontext_t*)UContext;
+   auto SigInfo = *static_cast<siginfo_t*>(Info);
+ 
++  // Guest state is only consistent at the start of a block, and in syscalls. In between, hold asynchronous signals:
++  // the guest's handler might look at the interrupted state or change it (Go's preemption, .NET's garbage collector).
++  const bool InSyscall = Thread->CurrentFrame->InSyscallInfo != 0;
+   auto MustDeferSignal = (Thread->CurrentFrame->State.DeferredSignalRefCount.Load() != 0);
+   if (Signal == SIGSEGV && SigInfo.si_code == SEGV_ACCERR && SigInfo.si_addr == reinterpret_cast<void*>(&Thread->InterruptFaultPage)) {
+-    if (!MustDeferSignal) {
++    if (!MustDeferSignal && (InSyscall || CTX->IsAddressInCodeBuffer(Thread, ArchHelpers::Context::GetPc(UContext)))) {
+       // We just reached the end of the outermost signal-deferring section and faulted to check for pending signals.
+       // Pull a signal frame off the stack.
+ 
+-      mprotect(reinterpret_cast<void*>(&Thread->InterruptFaultPage), sizeof(Thread->InterruptFaultPage), PROT_READ | PROT_WRITE);
++      SetInterruptPageProtected(ThreadObject, false);
+ 
+       if (ThreadObject->SignalInfo.DeferredSignalFrames.empty()) {
+         // No signals to defer. Just set the fault page back to RW and continue execution.
+@@ -664,6 +703,7 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
+     } else {
+ #ifdef ARCHITECTURE_arm64
+       // If RefCount != 0 then that means we hit an access with nested signal-deferring sections.
++      // Otherwise this is the end of a section outside of the JIT, the next block that runs will check again.
+       // Increment the PC past the `str zr, [x1]` to continue code execution until we reach the outermost section.
+       ArchHelpers::Context::SetPc(UContext, ArchHelpers::Context::GetPc(UContext) + 4);
+       return;
+@@ -673,7 +713,7 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
+       ERROR_AND_DIE_FMT("X86 shouldn't hit this InterruptFaultPage");
+ #endif
+     }
+-  } else if (IsAsyncSignal(&SigInfo, Signal) && MustDeferSignal) {
++  } else if (IsAsyncSignal(&SigInfo, Signal) && (MustDeferSignal || !InSyscall)) {
+     // If the signal is asynchronous (as determined by si_code) and FEX is in a state of needing
+     // to defer the signal, then add the signal to the thread's signal queue.
+     LOGMAN_THROW_A_FMT(ThreadObject->SignalInfo.DeferredSignalFrames.size() != ThreadObject->SignalInfo.DeferredSignalFrames.capacity(),
+@@ -691,12 +731,18 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
+       .SigMask = sigmask_val[0],
+     });
+ 
+-    // Update our host signal mask so we don't hit race conditions with signals
+-    // This allows us to maintain the expected signal mask through the guest signal handling and then all the way back again
+-    sigmask_val[0] = GetNewSigMask(Signal);
++    // Block all other asynchronous signals until this one is delivered, which restores the mask.
++    // This keeps them in order, and DeferredSignalFrames from growing.
++    uint64_t NewMask {};
++    for (size_t i = 1; i <= MAX_SIGNALS; ++i) {
++      if (!IsSynchronousSignal(i) && !HostHandlers[i].Required.load(std::memory_order_relaxed)) {
++        NewMask |= 1ULL << (i - 1);
++      }
++    }
++    sigmask_val[0] = NewMask;
+ 
+     // Now update the faulting page permissions so it will fault on write.
+-    mprotect(reinterpret_cast<void*>(&Thread->InterruptFaultPage), sizeof(Thread->InterruptFaultPage), PROT_NONE);
++    SetInterruptPageProtected(ThreadObject, true);
+ 
+     // Postpone the remainder of signal handling logic until we process the SIGSEGV triggered by writing to InterruptFaultPage.
+     return;
+@@ -838,7 +884,9 @@ bool SignalDelegator::UpdateHostThunk(int Signal) {
+   for (size_t i = 1; i < HostHandlers.size(); ++i) {
+     if (HostHandlers[i].Required.load(std::memory_order_relaxed)) {
+       SignalHandler.HostAction.sa_mask &= ~(1ULL << (i - 1));
+-    } else if (SigIsMember(&SignalHandler.GuestAction.sa_mask, i)) {
++    } else if (!IsSynchronousSignal(i) || SigIsMember(&SignalHandler.GuestAction.sa_mask, i)) {
++      // Asynchronous signals are always blocked while FEX's handler runs, so that they don't interrupt FEX itself.
++      // The mask for the guest's handler is set when the signal is delivered.
+       SignalHandler.HostAction.sa_mask |= (1ULL << (i - 1));
+     }
+   }
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator/GuestFramesManagement.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator/GuestFramesManagement.cpp
+index b93bedc..1c9b97b 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator/GuestFramesManagement.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator/GuestFramesManagement.cpp
+@@ -127,14 +127,17 @@ void SignalDelegator::RestoreFrame_x64(FEXCore::Core::InternalThreadState* Threa
+   auto* guest_uctx = reinterpret_cast<FEXCore::x86_64::ucontext_t*>(Context->UContextLocation);
+   [[maybe_unused]] auto* guest_siginfo = reinterpret_cast<siginfo_t*>(Context->SigInfoLocation);
+ 
+-  // If the guest modified the RIP then we need to take special precautions here
+-  if (Context->OriginalRIP != guest_uctx->uc_mcontext.gregs[FEXCore::x86_64::FEX_REG_RIP] || Context->FaultToTopAndGeneratedException) {
++  // If the guest could have modified its state then we need to take special precautions here
++  if (Context->OriginalRIP != guest_uctx->uc_mcontext.gregs[FEXCore::x86_64::FEX_REG_RIP] || Context->FaultToTopAndGeneratedException ||
++      (Context->Flags & ArchHelpers::Context::CONTEXT_FLAG_FULL_RESTORE)) {
+     Frame->InSyscallInfo = 0;
+ 
+     // Hack! Go back to the top of the dispatcher top
+     // This is only safe inside the JIT rather than anything outside of it
+     ArchHelpers::Context::SetPc(ucontext, Config.AbsoluteLoopTopAddressFillSRA);
+     ArchHelpers::Context::SetFillSRASingleInst(ucontext, false);
++    // The interrupted block won't be finished, free its stack
++    ArchHelpers::Context::SetSp(ucontext, ArchHelpers::Context::GetSp(ucontext) + Context->BlockStackSize);
+     // Set our state register to point to our guest thread data
+     ArchHelpers::Context::SetState(ucontext, reinterpret_cast<uint64_t>(Frame));
+ 
+@@ -206,14 +209,17 @@ void SignalDelegator::RestoreFrame_x64(FEXCore::Core::InternalThreadState* Threa
+ void SignalDelegator::RestoreFrame_ia32(FEXCore::Core::InternalThreadState* Thread, ArchHelpers::Context::ContextBackup* Context,
+                                         FEXCore::Core::CpuStateFrame* Frame, void* ucontext) {
+   SigFrame_i32* guest_uctx = reinterpret_cast<SigFrame_i32*>(Context->UContextLocation);
+-  // If the guest modified the RIP then we need to take special precautions here
+-  if (Context->OriginalRIP != guest_uctx->sc.ip || Context->FaultToTopAndGeneratedException) {
++  // If the guest could have modified its state then we need to take special precautions here
++  if (Context->OriginalRIP != guest_uctx->sc.ip || Context->FaultToTopAndGeneratedException ||
++      (Context->Flags & ArchHelpers::Context::CONTEXT_FLAG_FULL_RESTORE)) {
+     Frame->InSyscallInfo = 0;
+ 
+     // Hack! Go back to the top of the dispatcher top
+     // This is only safe inside the JIT rather than anything outside of it
+     ArchHelpers::Context::SetPc(ucontext, Config.AbsoluteLoopTopAddressFillSRA);
+     ArchHelpers::Context::SetFillSRASingleInst(ucontext, false);
++    // The interrupted block won't be finished, free its stack
++    ArchHelpers::Context::SetSp(ucontext, ArchHelpers::Context::GetSp(ucontext) + Context->BlockStackSize);
+     // Set our state register to point to our guest thread data
+     ArchHelpers::Context::SetState(ucontext, reinterpret_cast<uint64_t>(Frame));
+ 
+@@ -283,14 +289,17 @@ void SignalDelegator::RestoreFrame_ia32(FEXCore::Core::InternalThreadState* Thre
+ void SignalDelegator::RestoreRTFrame_ia32(FEXCore::Core::InternalThreadState* Thread, ArchHelpers::Context::ContextBackup* Context,
+                                           FEXCore::Core::CpuStateFrame* Frame, void* ucontext) {
+   RTSigFrame_i32* guest_uctx = reinterpret_cast<RTSigFrame_i32*>(Context->UContextLocation);
+-  // If the guest modified the RIP then we need to take special precautions here
+-  if (Context->OriginalRIP != guest_uctx->uc.uc_mcontext.gregs[FEXCore::x86::FEX_REG_EIP] || Context->FaultToTopAndGeneratedException) {
++  // If the guest could have modified its state then we need to take special precautions here
++  if (Context->OriginalRIP != guest_uctx->uc.uc_mcontext.gregs[FEXCore::x86::FEX_REG_EIP] || Context->FaultToTopAndGeneratedException ||
++      (Context->Flags & ArchHelpers::Context::CONTEXT_FLAG_FULL_RESTORE)) {
+     Frame->InSyscallInfo = 0;
+ 
+     // Hack! Go back to the top of the dispatcher top
+     // This is only safe inside the JIT rather than anything outside of it
+     ArchHelpers::Context::SetPc(ucontext, Config.AbsoluteLoopTopAddressFillSRA);
+     ArchHelpers::Context::SetFillSRASingleInst(ucontext, false);
++    // The interrupted block won't be finished, free its stack
++    ArchHelpers::Context::SetSp(ucontext, ArchHelpers::Context::GetSp(ucontext) + Context->BlockStackSize);
+     // Set our state register to point to our guest thread data
+     ArchHelpers::Context::SetState(ucontext, reinterpret_cast<uint64_t>(Frame));
+ 
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/ThreadManager.h b/Source/Tools/LinuxEmulation/LinuxSyscalls/ThreadManager.h
+index 0f45cf6..70e1e0a 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/ThreadManager.h
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/ThreadManager.h
+@@ -83,6 +83,9 @@ struct ThreadStateObject : public FEXCore::Allocator::FEXAllocOperators {
+     // Queue of thread local signal frames that have been deferred.
+     // Async signals aren't guaranteed to be delivered in any particular order, but FEX treats them as FILO.
+     fextl::vector<DeferredSignalState> DeferredSignalFrames;
++
++    // If InterruptFaultPage has no permissions, so that the next check for deferred signals faults.
++    bool InterruptPageProtected {};
+   } SignalInfo {};
+ 
+   // Seccomp thread specific data.

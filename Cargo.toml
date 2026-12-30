@@ -5,6 +5,11 @@ edition = "2021"
 description = "A lightweight Docker/Podman machine for macOS on libkrun"
 license = "Apache-2.0"
 
+[features]
+# Run x86 images through FEX. The guest image always contains FEX; without this
+# feature lwm never turns it on.
+x86-emulation = []
+
 [dependencies]
 libkrun = { version = "=2.0.0", default-features = false, features = ["blk", "net"] }
 anyhow = "1"

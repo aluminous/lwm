@@ -24,6 +24,14 @@ dnf -y -q install --setopt=install_weak_deps=False busybox cpio gzip zstd kmod e
 KV=$(ls $R/usr/lib/modules | grep -v 16k | head -1); echo "kernel $KV"
 (cd $SRC/rootfs && find . -type f) | while read -r f; do m=644; [ -x "$SRC/rootfs/$f" ] && m=755; install -D -m$m "$SRC/rootfs/$f" "$R/$f"; done
 mkdir -p $R/data $R/lower $R/Users $R/Volumes $R/private
+
+# x86 emulation: a static FEX, and the module that gives its threads x86 memory
+# ordering. $R is cached between builds, so remove the old copies first.
+rm -rf $R/usr/lib/lwm/fex $R/usr/lib/modules/$KV/extra $W/fex.out $W/lwm_tso.ko
+bash $SRC/fex/build.sh $W/fex $W/fex.out
+bash $SRC/tso/build.sh $KV $W/tso $W/lwm_tso.ko
+install -D -m755 $W/fex.out $R/usr/lib/lwm/fex
+install -D -m644 $W/lwm_tso.ko $R/usr/lib/modules/$KV/extra/lwm_tso.ko
 depmod -b $R $KV
 
 # kernel: Fedora's vmlinuz is an EFI zboot image; libkrun wants the arm64 Image inside it

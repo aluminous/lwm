@@ -19,7 +19,9 @@ jobs:
           owner=$(echo "${{ github.repository_owner }}" | tr A-Z a-z)
           LWM_DEFAULT_IMAGE=ghcr.io/$owner/lwm-image:latest cargo build --release --locked
       - name: Test
-        run: cargo test --release --locked
+        run: |
+          cargo test --release --locked
+          cargo test --release --locked --features x86-emulation
       - name: Sign
         run: |
           ./target/release/lwm setup
