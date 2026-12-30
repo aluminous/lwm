@@ -167,8 +167,10 @@ fn start_gvproxy(m: &Machine, cfg: &Config) -> Result<()> {
 }
 
 /// Keep the guest clock right: set it once the guest is up, and again whenever the
-/// host wakes from sleep (the guest's counter stops while the host sleeps).
-fn timesync(exec_sock: PathBuf, up: impl Fn() -> bool) {
+/// host wakes from sleep (the guest's counter stops while the host sleeps). Also keep
+/// its timezone right: `zone` is the one it booted with, `current` gives the one it
+/// should have now, which changes when the user travels (None: leave it as is).
+fn timesync(exec_sock: PathBuf, up: impl Fn() -> bool, mut zone: Option<String>, current: impl Fn() -> Option<String>) {
     let set = |why: &str| {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
         let cmd = format!("date -u -s @{}.{:09} >/dev/null", now.as_secs(), now.subsec_nanos());
@@ -196,6 +198,22 @@ fn timesync(exec_sock: PathBuf, up: impl Fn() -> bool) {
             set("host woke");
         }
         (wall, mono) = (w, m);
+
+        let Some(tz) = current().filter(|tz| zone.as_ref() != Some(tz)) else { continue };
+        match guest::exec_output(&exec_sock, &format!("/usr/lib/lwm/timezone {tz}")) {
+            Ok((0, _)) => info!("timesync: set guest timezone to {tz}"),
+            // 255: the connection closed before the command finished
+            Ok((255, _)) => {
+                warn!("timesync: timezone {tz}: connection closed");
+                continue;
+            }
+            Ok((c, out)) => warn!("timesync: timezone {tz}: exit {c}: {}", out.trim()),
+            Err(e) => {
+                warn!("timesync: timezone {tz}: {e:#}");
+                continue;
+            }
+        }
+        zone = Some(tz); // even if the guest refused it: trying again won't help
     }
 }
 
@@ -227,8 +245,11 @@ pub fn run(m: &Machine) -> Result<()> {
         let _ = std::fs::remove_file(m.sock(s));
     }
     std::fs::create_dir_all(m.guest_config_dir())?;
-    std::fs::write(m.guest_config_dir().join("guest.env"), cfg.guest_env(&m.name))?;
+    let zone = cfg.effective_timezone();
+    std::fs::write(m.guest_config_dir().join("guest.env"), cfg.guest_env(&m.name, zone.as_deref()))?;
     cfg.registries.write(&cfg.engine, &m.guest_config_dir().join("etc")).context("[registries] in config.toml")?;
+    // after registries, which clears etc; logged once the logger is running
+    let mac_certs = cfg.trust_mac_certs.then(|| crate::keychain::write(&m.guest_config_dir().join("etc")));
 
     // Block the stop signals in every thread; one thread waits for them.
     unsafe {
@@ -245,6 +266,11 @@ pub fn run(m: &Machine) -> Result<()> {
     start_gvproxy(m, &cfg)?;
 
     init_log(m, cfg.log_level)?;
+    match mac_certs {
+        Some(Ok(n)) if n > 0 => info!("trusting {n} CA certificates from the keychain in the VM"),
+        Some(Err(e)) => warn!("can't read the keychain's trusted CAs; the VM starts without them: {e:#}"),
+        _ => {}
+    }
 
     let cmdline = format!("{} lwm.image={}", img.meta.cmdline, cfg.image_id);
     let payload = Payload::load_external(&img.kernel(), img.kernel_format()?, Some(&img.initrd()), &cmdline)?;
@@ -305,7 +331,8 @@ pub fn run(m: &Machine) -> Result<()> {
         std::thread::spawn({
             let s = exec_sock.clone();
             let mm = Machine::new(&m.name).unwrap();
-            move || timesync(s, move || mm.guest_up())
+            let cfg = cfg.clone();
+            move || timesync(s, move || mm.guest_up(), zone, move || cfg.effective_timezone())
         });
     }
     if std::env::var_os("LWM_NO_FORWARD").is_none() {

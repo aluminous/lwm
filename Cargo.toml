@@ -20,6 +20,10 @@ serde_json = "1"
 toml = "0.8"
 # native-certs: trust what macOS trusts (custom CAs in the keychain), not a built-in list
 ureq = { version = "2", features = ["native-certs"] }
+# the keychain's trust settings; the versions ureq's native-certs already uses
+security-framework = "2"
+security-framework-sys = "2"
+core-foundation = "0.9"
 sha2 = "0.10"
 log = "0.4"
 env_logger = "0.11"
