@@ -73,7 +73,7 @@ pub struct MemoryConfig {
     pub small_release: String,
     /// Guest page_reporting_order (0 = 4 KiB pages, 2 = 16 KiB, 9 = 2 MiB).
     pub report_order: u32,
-    /// Run memory.reclaim + compaction in the guest every `reclaim_interval` seconds.
+    /// Drop file cache that wasn't used lately, and compact, every `reclaim_interval` seconds.
     pub reclaim: bool,
     pub reclaim_interval: u32,
 }

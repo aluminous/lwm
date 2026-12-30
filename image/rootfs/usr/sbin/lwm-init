@@ -59,7 +59,11 @@ mkdir -p /data/vartmp; chmod 1777 /data/vartmp; mount --bind /data/vartmp /var/t
   echo "$REPORT_ORDER" > /sys/module/page_reporting/parameters/page_reporting_order
 if [ "$RECLAIM" = 1 ]; then
   echo 100 > /proc/sys/vm/compaction_proactiveness
-  (while :; do sleep "$RECLAIM_INTERVAL"; echo 64G > /sys/fs/cgroup/memory.reclaim 2>/dev/null
+  # Ask only for the file cache that wasn't used lately. The kernel retries until it has freed
+  # the amount asked for, so more than there is (it was 64G) keeps evicting files in use, and
+  # the programs that need them hang for 10 s or longer.
+  (while :; do sleep "$RECLAIM_INTERVAL"
+     awk '/^inactive_file /{print $2}' /sys/fs/cgroup/memory.stat > /sys/fs/cgroup/memory.reclaim
      echo 1 > /proc/sys/vm/compact_memory; done) > /dev/null 2>&1 &
 fi
 
