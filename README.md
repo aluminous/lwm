@@ -52,6 +52,7 @@ the `krun-lite` notes this project grew out of.
 | `lwm upgrade [NAME]` | switch to the newest guest image now; restarts the machine if it's running |
 | `lwm stop [NAME]` | clean shutdown (engine stopped, data disk flushed) |
 | `lwm status [NAME]` | state, uptime, memory and disk use, image, ports; exits 1 unless the engine answers |
+| `lwm df [NAME]` | what takes up the data disk: images, containers, volumes, build cache |
 | `lwm list` | machines and their sockets |
 | `lwm shell [NAME]` | interactive root shell in the guest |
 | `lwm shell [NAME] [-i] -- CMD` | run a command; its exit status passes through, and `-i` sends stdin |
