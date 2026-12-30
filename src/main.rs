@@ -1,4 +1,5 @@
 mod config;
+mod df;
 mod forward;
 mod guest;
 mod http;
@@ -81,6 +82,11 @@ enum Cmd {
         #[arg(default_value = "default")]
         name: String,
     },
+    /// Show what takes up a machine's disk: images, containers, volumes, build cache
+    Df {
+        #[arg(default_value = "default")]
+        name: String,
+    },
     /// List machines
     #[command(alias = "ls")]
     List,
@@ -148,6 +154,7 @@ fn real_main(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
+        Cmd::Df { name } => df::show(&Machine::new(&name)?),
         Cmd::List => list(),
         Cmd::Shell { name, interactive, cmd } => shell(&name, interactive, cmd),
         Cmd::Ports { name } => ports(&name),
