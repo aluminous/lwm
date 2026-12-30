@@ -69,6 +69,26 @@ S=$W/stage; rm -rf $S; cp -a $R $S
 rm -rf $S/var/cache/* $S/var/lib/dnf $S/var/log/* $S/usr/share/doc $S/usr/share/man $S/usr/share/info \
   $S/usr/lib/modules/$KV/vmlinuz $S/boot/* $S/usr/lib/firmware
 find $S/usr/share/locale -mindepth 1 -maxdepth 1 ! -name 'en*' -exec rm -rf {} + 2>/dev/null || true
+# Hardware the VM never has: device trees (libkrun makes its own), sound, cameras and TV,
+# GPUs, sensors. Network drivers stay, because containers and VPNs use some of them.
+M=$S/usr/lib/modules/$KV
+rm -rf $M/dtb $M/kernel/sound $M/kernel/drivers/{media,gpu,iio}
+rm -f $S/usr/bin/containerd-stress   # a load tester
+depmod -b $S $KV
+# What containers, their networks, VPNs and volumes may load, whether or not lwm-init loads
+# it, must come out as it went in: the same modules, with the same dependencies.
+bad=
+deps() { modprobe -d $1 -S $KV --show-depends $2 | sed "s|$1/|/|"; }
+for m in virtio_blk virtio_net virtio_balloon virtio_console virtiofs vmw_vsock_virtio_transport \
+         overlay erofs ext4 xfs btrfs fuse nfs cifs loop dm_mod dm_crypt dm_thin_pool \
+         bridge br_netfilter veth vxlan geneve macvlan macvtap ipvlan ipvtap dummy ifb bonding vrf tun \
+         nf_tables nft_compat nft_chain_nat nft_ct nft_masq nft_nat nft_redir nft_reject_inet nft_fib_inet \
+         iptable_nat iptable_filter xt_MASQUERADE xt_addrtype xt_conntrack xt_comment xt_mark xt_nat \
+         xt_multiport xt_statistic xt_set ip_set ip_set_hash_ip ip_set_hash_net ip_vs ip_vs_rr nf_conntrack_netlink \
+         wireguard ppp_generic pppoe esp4 esp6 xfrm_user xfrm_interface sctp sch_htb sch_netem cls_bpf; do
+  want=$(deps $R $m) && [ "$want" = "$(deps $S $m)" ] || bad="$bad $m"
+done
+[ -z "$bad" ] || { echo "missing or changed modules:$bad" >&2; exit 1; }
 rm -f $OUT/root.erofs
 mkfs.erofs -zlz4hc,12 -T0 --all-root -Eztailpacking $OUT/root.erofs $S > /dev/null
 rm -rf $S

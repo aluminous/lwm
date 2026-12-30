@@ -1,10 +1,13 @@
 # Builds the guest image (image/build.sh) and pushes it to ghcr.io as an OCI artifact.
+# Pull requests only build it.
 name: image
 on:
   push:
     branches: [main]
     paths: [image/**, .github/workflows/image.yml]
     tags: ["image-v*"]
+  pull_request:
+    paths: [image/**, .github/workflows/image.yml]
   workflow_dispatch:
 
 # One build at a time per branch or tag, so an older commit can't finish last and take `latest`.
@@ -30,7 +33,9 @@ jobs:
             registry.fedoraproject.org/fedora:45 bash /src/build.sh
           ls -la out
       - uses: oras-project/setup-oras@v1
+        if: github.event_name != 'pull_request'
       - name: Push
+        if: github.event_name != 'pull_request'
         run: |
           owner=$(echo "${{ github.repository_owner }}" | tr A-Z a-z)
           repo=ghcr.io/$owner/lwm-image

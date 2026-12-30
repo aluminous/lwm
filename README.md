@@ -236,7 +236,9 @@ lwm init dev --image-dir out
 
 The image contains Fedora packages: the kernel, moby-engine, podman and
 their dependencies. Their sources are Fedora's SRPMs for the versions recorded
-in `lwm.json`.
+in `lwm.json`. The build leaves out device trees and the drivers for sound, cameras,
+GPUs and sensors, which the VM doesn't have, and checks that this didn't change the
+modules that containers, their networks and VPNs use.
 
 It also contains two programs built from source by `image/build.sh`:
 
