@@ -85,7 +85,7 @@ impl Default for MemoryConfig {
             small_release: "reusable".into(),
             report_order: 2,
             reclaim: true,
-            reclaim_interval: 30,
+            reclaim_interval: 120,
         }
     }
 }

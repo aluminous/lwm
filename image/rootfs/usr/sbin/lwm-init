@@ -18,7 +18,7 @@ done
 
 mkdir -p /run/lwm/config
 mount -t virtiofs -o ro lwm-config /run/lwm/config 2>/dev/null
-ENGINE=docker HOSTNAME=lwm REPORT_ORDER=2 RECLAIM=1 RECLAIM_INTERVAL=30 HOST_MOUNTS= X86=0 TIMEZONE=
+ENGINE=docker HOSTNAME=lwm REPORT_ORDER=2 RECLAIM=1 RECLAIM_INTERVAL=120 HOST_MOUNTS= X86=0 TIMEZONE=
 [ -f /run/lwm/config/guest.env ] && . /run/lwm/config/guest.env
 
 echo "$HOSTNAME" > /proc/sys/kernel/hostname; echo "$HOSTNAME" > /etc/hostname
