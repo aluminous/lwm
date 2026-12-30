@@ -7,6 +7,11 @@ on:
     tags: ["image-v*"]
   workflow_dispatch:
 
+# One build at a time per branch or tag, so an older commit can't finish last and take `latest`.
+concurrency:
+  group: image-${{ github.ref }}
+  cancel-in-progress: false
+
 permissions:
   contents: read
   packages: write
