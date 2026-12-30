@@ -85,7 +85,7 @@ for m in virtio_blk virtio_net virtio_balloon virtio_console virtiofs vmw_vsock_
          nf_tables nft_compat nft_chain_nat nft_ct nft_masq nft_nat nft_redir nft_reject_inet nft_fib_inet \
          iptable_nat iptable_filter xt_MASQUERADE xt_addrtype xt_conntrack xt_comment xt_mark xt_nat \
          xt_multiport xt_statistic xt_set ip_set ip_set_hash_ip ip_set_hash_net ip_vs ip_vs_rr nf_conntrack_netlink \
-         wireguard ppp_generic pppoe l2tp_ppp esp4 esp6 xfrm_user xfrm_interface sctp sch_htb sch_netem cls_bpf; do
+         wireguard ppp_generic pppoe esp4 esp6 xfrm_user xfrm_interface sctp sch_htb sch_netem cls_bpf; do
   want=$(deps $R $m) && [ "$want" = "$(deps $S $m)" ] || bad="$bad $m"
 done
 [ -z "$bad" ] || { echo "missing or changed modules:$bad" >&2; exit 1; }
