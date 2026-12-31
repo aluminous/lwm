@@ -65,7 +65,8 @@ the `krun-lite` notes this project grew out of.
 Settings live in `~/.local/share/lwm/machines/NAME/config.toml` (or under
 `$LWM_HOME`): CPUs, memory, mounts, DAX window size, x86 emulation, timezone,
 certificate trust, registries, and the memory-return knobs. They apply on the
-next start.
+next start, which warns about settings it doesn't know or that are in the wrong
+table. The path of a shared folder can't have spaces in it.
 
 ## Pulling images behind a custom CA
 

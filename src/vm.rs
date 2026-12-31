@@ -1,7 +1,7 @@
 //! The VM process (`lwm __run NAME`): starts gvproxy, configures libkrun and
 //! enters the VM. libkrun exits the process when the guest powers off.
 
-use crate::config::{Config, Machine};
+use crate::config::{Config, FreePageReporting, Machine, SmallRelease};
 use crate::forward::Forwarder;
 use crate::guest;
 use crate::image::Image;
@@ -298,7 +298,7 @@ pub fn run(m: &Machine) -> Result<()> {
         libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
     }
 
-    if cfg.memory.small_release == "reusable" {
+    if cfg.memory.small_release == SmallRelease::Reusable {
         std::env::set_var("KRUN_SMALL_RELEASE", "reusable");
     }
     start_gvproxy(m, &cfg)?;
@@ -320,10 +320,9 @@ pub fn run(m: &Machine) -> Result<()> {
     // The guest names disks (vda, vdb) by the order they're added in.
     let mut devices = MmioDeviceManager::new();
     let mut balloon = BalloonDevice::new()?;
-    balloon.set_free_page_reporting_mode(if cfg.memory.free_page_reporting == "replace" {
-        FreePageReportingMode::Replace
-    } else {
-        FreePageReportingMode::Default
+    balloon.set_free_page_reporting_mode(match cfg.memory.free_page_reporting {
+        FreePageReporting::Replace => FreePageReportingMode::Replace,
+        FreePageReporting::Default => FreePageReportingMode::Default,
     });
     devices.add(balloon);
     devices.add(RngDevice::new()?);
