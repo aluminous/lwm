@@ -262,6 +262,10 @@ impl Machine {
     pub fn log_file(&self) -> PathBuf {
         self.dir.join("lwm.log")
     }
+    /// The log of the boot before this one.
+    pub fn old_log_file(&self) -> PathBuf {
+        self.dir.join("lwm.log.old")
+    }
     pub fn console_log(&self) -> PathBuf {
         self.dir.join("console.log")
     }

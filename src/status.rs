@@ -1,11 +1,10 @@
 //! `lwm status`: one machine at a glance.
 
 use anyhow::Result;
-use std::os::unix::fs::MetadataExt;
 use std::time::{Duration, SystemTime};
 
 use crate::config::Machine;
-use crate::{engine_ready, ports_doc, upgrade};
+use crate::{df, engine_ready, ports_doc, upgrade};
 
 /// Print the machine's status. Returns whether its engine answers.
 pub fn show(m: &Machine) -> Result<bool> {
@@ -41,10 +40,8 @@ pub fn show(m: &Machine) -> Result<bool> {
             None => format!("{} MiB limit", cfg.memory_mib),
         },
     );
-    if let Ok(f) = std::fs::metadata(m.data_disk()) {
-        // sparse: allocated blocks against the apparent size
-        let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
-        row("Disk", format!("{:.1} GiB used, {:.0} GiB limit", gib(f.blocks() * 512), gib(f.len())));
+    if let Ok((used, limit)) = df::data_disk(m) {
+        row("Disk", format!("{} used, {} limit", df::human(used), df::human(limit)));
     }
     row("Image", format!("{} ({})", upgrade::version(&cfg.image_id), cfg.image));
     if let Some(id) = upgrade::pending(m, &cfg) {

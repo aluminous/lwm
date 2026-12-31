@@ -51,7 +51,14 @@ fn parse_guest(out: &str) -> Option<(u64, u64)> {
     Some((n.next()??, n.next()??))
 }
 
-fn human(bytes: u64) -> String {
+/// What the data disk takes on the Mac, and its limit. It's sparse, so these are the
+/// allocated blocks and the apparent size.
+pub fn data_disk(m: &Machine) -> std::io::Result<(u64, u64)> {
+    let f = std::fs::metadata(m.data_disk())?;
+    Ok((f.blocks() * 512, f.len()))
+}
+
+pub fn human(bytes: u64) -> String {
     let mib = bytes as f64 / (1u64 << 20) as f64;
     if mib < 1024.0 {
         format!("{mib:.0} MiB")
@@ -62,7 +69,7 @@ fn human(bytes: u64) -> String {
 
 pub fn show(m: &Machine) -> Result<()> {
     m.config()?;
-    let disk = std::fs::metadata(m.data_disk()).context("reading the data disk")?;
+    let (disk, limit) = data_disk(m).context("reading the data disk")?;
     // guest_up first: connecting before the guest listens can wedge libkrun's vsock muxer
     if m.pid().is_none() || !m.guest_up() || !engine_ready(m) {
         bail!("{} isn't running, or its engine doesn't answer; see `lwm status {}`", m.name, m.name);
@@ -86,8 +93,7 @@ pub fn show(m: &Machine) -> Result<()> {
     // the engine leaves some things out, such as its metadata and layers that it unpacked twice
     row("Other", used.saturating_sub(u.total() + own), String::new());
     row("Total in the VM", used, String::new());
-    // sparse: allocated blocks against the apparent size
-    row("On the Mac", disk.blocks() * 512, format!("limit {}", human(disk.len())));
+    row("On the Mac", disk, format!("limit {}", human(limit)));
     Ok(())
 }
 

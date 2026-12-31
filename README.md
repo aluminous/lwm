@@ -59,7 +59,7 @@ the `krun-lite` notes this project grew out of.
 | `lwm shell [NAME] [-i] -- CMD` | run a command; its exit status passes through, and `-i` sends stdin |
 | `lwm env [NAME]` | `export DOCKER_HOST=...` |
 | `lwm ports [NAME]` | published ports, and ports that couldn't be published |
-| `lwm logs [NAME]` | lwm, libkrun and guest console logs |
+| `lwm logs [NAME]` | lwm, libkrun and guest console logs since the last start; `lwm.log.old` beside `config.toml` has the start before |
 | `lwm rm [NAME]` | delete a machine and its data |
 
 Settings live in `~/.local/share/lwm/machines/NAME/config.toml` (or under
@@ -82,7 +82,8 @@ Machines keep their guest image current. A running machine checks its image
 reference once a day and downloads a newer image in the background; the next
 `lwm start` switches to it. If the new image doesn't come up, lwm goes back to
 the old one and doesn't pick that image automatically again. `lwm upgrade`
-does it all right away.
+does it all right away. Images that no machine uses any more are removed after
+an upgrade, the daily check and `lwm rm`.
 
 An upgrade keeps containers, images, volumes, networks and root's home. Other
 changes made to the VM's root filesystem (say, packages installed from
