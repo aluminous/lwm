@@ -5,6 +5,7 @@ use crate::config::{Config, Machine};
 use crate::forward::Forwarder;
 use crate::guest;
 use crate::image::Image;
+use crate::process;
 use anyhow::{anyhow, bail, Context, Result};
 use log::{info, warn};
 use krun::{
@@ -131,15 +132,18 @@ fn wait_for(p: &Path, timeout: Duration) -> bool {
     true
 }
 
+/// A gvproxy left behind by a crashed VM process. The number in its PID file may belong
+/// to another program by now, so look for the file's path in the arguments.
+fn leftover_gvproxy(pid_file: &Path) -> Option<i32> {
+    process::from_pid_file(pid_file, |args| args.iter().any(|a| Path::new(a) == pid_file))
+}
+
 fn start_gvproxy(m: &Machine, cfg: &Config) -> Result<()> {
     let gv = find_gvproxy(cfg)?;
     let net = m.sock("gvproxy-net.sock");
     let api = m.sock("gvproxy-api.sock");
-    // a gvproxy left behind by a crashed VM process
-    if let Ok(pid) = std::fs::read_to_string(m.sock("gvproxy.pid")) {
-        if let Ok(pid) = pid.trim().parse::<i32>() {
-            unsafe { libc::kill(pid, libc::SIGTERM) };
-        }
+    if let Some(pid) = leftover_gvproxy(&m.sock("gvproxy.pid")) {
+        unsafe { libc::kill(pid, libc::SIGTERM) };
     }
     let _ = std::fs::remove_file(&net);
     let _ = std::fs::remove_file(&api);
@@ -358,5 +362,33 @@ pub fn run(m: &Machine) -> Result<()> {
     match vm.run_and_exit() {
         Err(e) => Err(e).context("running the VM"),
         Ok(never) => never,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_leftover_gvproxy_is_known_by_its_pid_file() {
+        let dir = std::env::temp_dir().join(format!("lwm-gvproxy-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("gvproxy.pid");
+        assert_eq!(leftover_gvproxy(&file), None);
+
+        // this test: running, but not gvproxy
+        std::fs::write(&file, std::process::id().to_string()).unwrap();
+        assert_eq!(leftover_gvproxy(&file), None);
+
+        let mut gv = process::tests::spawn_with_args(&dir, &["gvproxy", "-pid-file", file.to_str().unwrap()]);
+        std::fs::write(&file, gv.id().to_string()).unwrap();
+        assert_eq!(leftover_gvproxy(&file), Some(gv.id() as i32));
+        // another machine's gvproxy
+        std::fs::write(dir.join("other.pid"), gv.id().to_string()).unwrap();
+        assert_eq!(leftover_gvproxy(&dir.join("other.pid")), None);
+
+        gv.kill().unwrap();
+        gv.wait().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

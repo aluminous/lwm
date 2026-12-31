@@ -5,6 +5,7 @@ mod guest;
 mod http;
 mod image;
 mod keychain;
+mod process;
 mod registries;
 mod sign;
 mod status;
@@ -372,7 +373,8 @@ fn stop(m: &Machine) -> Result<()> {
     loop {
         // if this process started the VM (lwm upgrade), reap it: a zombie looks alive
         unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
-        if m.pid().is_none() {
+        // not m.pid(), which misses a VM that is still exiting and may have its disk open
+        if unsafe { libc::kill(pid, 0) } != 0 {
             break;
         }
         if t.elapsed() > Duration::from_secs(40) {
