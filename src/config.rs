@@ -1,5 +1,5 @@
 use anyhow::{bail, Context, Result};
-use serde::{Deserialize, Serialize};
+use serde::{de, Deserialize, Deserializer, Serialize};
 use std::path::{Path, PathBuf};
 
 use crate::process;
@@ -68,10 +68,8 @@ pub struct Mount {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct MemoryConfig {
-    /// "replace" or "default".
-    pub free_page_reporting: String,
-    /// "reusable" or "free".
-    pub small_release: String,
+    pub free_page_reporting: FreePageReporting,
+    pub small_release: SmallRelease,
     /// Guest page_reporting_order (0 = 4 KiB pages, 2 = 16 KiB, 9 = 2 MiB).
     pub report_order: u32,
     /// Drop file cache that wasn't used lately, and compact, every `reclaim_interval` seconds.
@@ -79,11 +77,28 @@ pub struct MemoryConfig {
     pub reclaim_interval: u32,
 }
 
+/// What libkrun does with 2 MiB blocks that the guest reports as free: swap them for
+/// fresh memory, or the same as with smaller ones.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum FreePageReporting {
+    Replace,
+    Default,
+}
+
+/// How smaller free blocks go back to macOS: MADV_FREE_REUSABLE or MADV_FREE.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum SmallRelease {
+    Reusable,
+    Free,
+}
+
 impl Default for MemoryConfig {
     fn default() -> Self {
         MemoryConfig {
-            free_page_reporting: "replace".into(),
-            small_release: "reusable".into(),
+            free_page_reporting: FreePageReporting::Replace,
+            small_release: SmallRelease::Reusable,
             report_order: 2,
             reclaim: true,
             reclaim_interval: 120,
@@ -126,6 +141,68 @@ fn timezone_from_path(path: &str) -> Option<&str> {
     valid_timezone(name).then_some(name)
 }
 
+/// The names of the settings in `T`, as serde knows them: its derived code passes them to
+/// the deserializer.
+fn settings<T: for<'de> Deserialize<'de>>() -> &'static [&'static str] {
+    struct Names<'a>(&'a mut &'static [&'static str]);
+
+    impl<'de> Deserializer<'de> for Names<'_> {
+        type Error = de::value::Error;
+
+        fn deserialize_struct<V: de::Visitor<'de>>(
+            self,
+            _: &'static str,
+            fields: &'static [&'static str],
+            v: V,
+        ) -> std::result::Result<V::Value, Self::Error> {
+            *self.0 = fields;
+            self.deserialize_any(v)
+        }
+
+        fn deserialize_any<V: de::Visitor<'de>>(self, _: V) -> std::result::Result<V::Value, Self::Error> {
+            Err(de::Error::custom("this only gets the names"))
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string bytes byte_buf option unit
+            unit_struct newtype_struct seq tuple tuple_struct map enum identifier ignored_any
+        }
+    }
+
+    let mut names: &'static [&'static str] = &[];
+    let _ = T::deserialize(Names(&mut names));
+    names
+}
+
+/// The settings in the text of a config.toml that do nothing, one message for each.
+fn ignored_settings(text: &str) -> Vec<String> {
+    let Ok(top) = text.parse::<toml::Table>() else { return vec![] }; // Config::load says why
+    let table = |key: &str| top.get(key).and_then(|v| v.as_table());
+    let mounts = top.get("mounts").and_then(|v| v.as_array()).into_iter().flatten();
+    // each table, the settings it can have, and the words for "in it" and for moving there
+    let mut tables = vec![
+        (Some(&top), settings::<Config>(), "", "above the first [table]"),
+        (table("memory"), settings::<MemoryConfig>(), " in [memory]", "to [memory]"),
+        (table("registries"), settings::<Registries>(), " in [registries]", "to [registries]"),
+    ];
+    tables.extend(mounts.map(|m| (m.as_table(), settings::<Mount>(), " in [[mounts]]", "to [[mounts]]")));
+
+    let mut out = Vec::new();
+    for (table, known, here, _) in &tables {
+        for (key, value) in table.iter().flat_map(|t| t.iter()).filter(|(k, _)| !known.contains(&k.as_str())) {
+            let place = tables.iter().find(|(_, known, ..)| known.contains(&key.as_str()));
+            if let Some((.., there)) = place {
+                out.push(format!("{key}{here} does nothing; move it {there}"));
+            } else if key != "x86_emulation" {
+                out.push(format!("there is no setting {key}{here}"));
+            } else if value.as_bool() != Some(false) {
+                out.push("x86_emulation does nothing, because this lwm was built without that feature".into());
+            }
+        }
+    }
+    out
+}
+
 impl Config {
     pub fn new(cpus: u8, memory_mib: u32, disk_gib: u64, engine: &str, image: &str, image_id: &str) -> Self {
         Config {
@@ -164,6 +241,19 @@ impl Config {
 
     pub fn save(&self, path: &Path) -> Result<()> {
         std::fs::write(path, toml::to_string_pretty(self)?)?;
+        Ok(())
+    }
+
+    /// Fails if a shared folder's path can't reach the guest: lwm-init gets the paths in a
+    /// shell string, separated by spaces.
+    pub fn check_mounts(&self) -> Result<()> {
+        for m in &self.mounts {
+            let bad = |c: &char| c.is_whitespace() || c.is_control() || "\"\\$`*?[".contains(*c);
+            if let Some(c) = m.host.chars().find(bad) {
+                let c = if c == ' ' { "a space".to_string() } else { format!("{c:?}") };
+                bail!("can't share {:?}, because its path has {c} in it; share a folder above it, or rename it", m.host);
+            }
+        }
         Ok(())
     }
 
@@ -240,6 +330,10 @@ impl Machine {
             bail!("machine {:?} does not exist; create it with `lwm init {}`", self.name, self.name);
         }
         Config::load(&self.config_path())
+    }
+    /// The settings in config.toml that do nothing, one message for each.
+    pub fn ignored_settings(&self) -> Vec<String> {
+        std::fs::read_to_string(self.config_path()).map(|s| ignored_settings(&s)).unwrap_or_default()
     }
     pub fn data_disk(&self) -> PathBuf {
         self.dir.join("data.img")
@@ -339,6 +433,61 @@ mod tests {
         vm.wait().unwrap();
         assert_eq!(m("dev").pid(), None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_new_config_has_no_ignored_settings() {
+        let mut c = cfg();
+        c.gvproxy = Some("/opt/gvproxy".into());
+        c.registries.ca_certs.push("/ca.pem".into());
+        c.registries.insecure.push("reg.local".into());
+        c.registries.mirrors.insert("docker.io".into(), vec!["m.corp".into()]);
+        assert!(ignored_settings(&toml::to_string_pretty(&c).unwrap()).is_empty());
+    }
+
+    #[test]
+    fn ignored_settings_are_named() {
+        let t = "reclaim = false\ntimezon = \"UTC\"\n\
+                 [[mounts]]\nhost = \"/a\"\n[[mounts]]\nhost = \"/b\"\nreadonly = true\n\
+                 [memory]\nreclaim = true\ntrust_mac_certs = false\n\
+                 [registries]\nmirror = 1\n[registries.mirrors]\n\"any.host\" = []\n";
+        assert_eq!(
+            ignored_settings(t),
+            [
+                "reclaim does nothing; move it to [memory]",
+                "there is no setting timezon",
+                "trust_mac_certs in [memory] does nothing; move it above the first [table]",
+                "there is no setting mirror in [registries]",
+                "there is no setting readonly in [[mounts]]",
+            ]
+        );
+    }
+
+    #[test]
+    fn memory_modes_are_checked() {
+        let s = toml::to_string_pretty(&cfg()).unwrap();
+        assert!(s.contains("free_page_reporting = \"replace\"\nsmall_release = \"reusable\"\n"));
+        let load = |mode: &str| toml::from_str::<Config>(&s.replace("\"replace\"", mode));
+        assert_eq!(load("\"default\"").unwrap().memory.free_page_reporting, FreePageReporting::Default);
+        assert!(load("\"replce\"").unwrap_err().to_string().contains("expected `replace` or `default`"));
+    }
+
+    #[test]
+    fn mounts_that_the_guest_cannot_get_are_refused() {
+        let check = |host: &str| {
+            let mut c = cfg();
+            c.mounts.push(Mount { host: host.into(), read_only: false });
+            c.check_mounts()
+        };
+        cfg().check_mounts().unwrap();
+        for ok in ["/Volumes/Disk", "/Volumes/사진", "/srv/a-b_c.d,e:f(1)'2'"] {
+            check(ok).unwrap();
+        }
+        let e = check("/Volumes/My Disk").unwrap_err().to_string();
+        assert!(e.contains("\"/Volumes/My Disk\", because its path has a space in it"), "{e}");
+        for bad in ["/a\tb", "/a\nb", "/a\"b", "/a$b", "/a`b`", "/a\\b", "/a*", "/a?", "/a[b]"] {
+            assert!(check(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[cfg(feature = "x86-emulation")]
@@ -443,5 +592,7 @@ mod tests {
         // a config from an lwm built with the feature still loads
         let c: Config = toml::from_str(&format!("x86_emulation = true\n{s}")).unwrap();
         assert!(c.guest_env("m", None).contains("\nX86=0\n"));
+        assert_eq!(ignored_settings("x86_emulation = true").len(), 1);
+        assert!(ignored_settings("x86_emulation = false").is_empty());
     }
 }

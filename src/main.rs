@@ -237,6 +237,19 @@ fn engine_ready(m: &Machine) -> bool {
     http::request(&m.docker_sock(), "GET", "/_ping", None, Duration::from_secs(2)).ok().map(|r| r.0) == Some(200)
 }
 
+/// What has to be right before a machine starts. Also names the settings that do nothing.
+fn check_start(m: &Machine, cfg: &Config) -> Result<()> {
+    if sign::ensure_entitled()? {
+        sign::reexec();
+    }
+    cfg.check_mounts().with_context(|| format!("mounts in {}", m.config_path().display()))?;
+    vm::find_gvproxy(cfg)?;
+    for s in m.ignored_settings() {
+        eprintln!("lwm: warning: {}: {s}", m.config_path().display());
+    }
+    Ok(())
+}
+
 /// Switch to `id` and start; go back to the current image if it doesn't come up. `hold`
 /// keeps both images until it's clear which one the machine uses.
 fn start_with(m: &Machine, cfg: &Config, id: &str, hold: image::Hold) -> Result<()> {
@@ -270,10 +283,7 @@ fn upgrade(name: &str) -> Result<()> {
         eprintln!("{name} already has the newest image ({})", upgrade::version(&id));
         return Ok(());
     }
-    if sign::ensure_entitled()? {
-        sign::reexec();
-    }
-    vm::find_gvproxy(&cfg)?;
+    check_start(&m, &cfg)?;
     let running = m.pid().is_some();
     if running {
         stop(&m)?;
@@ -295,10 +305,7 @@ fn start(name: &str, foreground: bool) -> Result<()> {
     if let Some(pid) = m.pid() {
         bail!("machine {name} is already running (pid {pid})");
     }
-    if sign::ensure_entitled()? {
-        sign::reexec();
-    }
-    vm::find_gvproxy(&cfg)?;
+    check_start(&m, &cfg)?;
     if foreground {
         new_log(&m);
         let exe = std::env::current_exe()?;
