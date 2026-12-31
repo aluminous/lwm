@@ -23,6 +23,7 @@ dnf -y -q install --setopt=install_weak_deps=False busybox cpio gzip zstd kmod e
   bash coreutils kmod findutils grep gawk e2fsprogs ca-certificates tzdata
 # a root cached before tzdata was in that list
 [ -d $R/usr/share/zoneinfo ] || dnf -y --installroot=$R --releasever=45 --use-host-config --setopt=install_weak_deps=False install tzdata
+chroot $R fstrim --version   # lwm-init needs it, and would only log that it's missing
 KV=$(ls $R/usr/lib/modules | grep -v 16k | head -1); echo "kernel $KV"
 (cd $SRC/rootfs && find . -type f) | while read -r f; do m=644; [ -x "$SRC/rootfs/$f" ] && m=755; install -D -m$m "$SRC/rootfs/$f" "$R/$f"; done
 mkdir -p $R/data $R/lower $R/Users $R/Volumes $R/private

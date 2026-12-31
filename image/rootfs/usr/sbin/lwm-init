@@ -67,6 +67,11 @@ if [ "$RECLAIM" = 1 ]; then
      echo 1 > /proc/sys/vm/compact_memory; done) > /dev/null 2>&1 &
 fi
 
+# disk: give the space of deleted files back to the Mac, by punching holes in the disk file.
+# ext4 skips block groups where nothing was freed since the last pass, so a pass with nothing
+# to do costs nothing. Extents under 64 KiB stay: they are most of the work and little of the space.
+(while sleep 600; do fstrim -m 64K /data || { log "fstrim failed"; break; }; done) > /dev/null 2>&1 &
+
 # x86 programs run through FEX, if lwm was built with its x86-emulation feature.
 # F makes the kernel open FEX now and keep it open, so it works in every container,
 # however deeply nested, with nothing mounted into it.
