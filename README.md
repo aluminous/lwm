@@ -28,7 +28,8 @@ lwm aims for the smallest idle memory a container VM can have on macOS:
   initramfs is emptied by `switch_root`.
 - **Read-only, compressed root.** The image is an erofs filesystem shared by
   every machine. Each machine has its own sparse data disk for the overlay's
-  upper layer and the engine's storage.
+  upper layer and the engine's storage. Space freed in it, say by deleting an
+  image, goes back to macOS within 10 minutes, or when the machine stops.
 - **Freed guest memory goes back to macOS.** Free page reporting at 16 KiB
   granularity. libkrun's REPLACE mode swaps freed 2 MiB blocks for fresh memory,
   and a patched device returns smaller blocks with `MADV_FREE_REUSABLE`.

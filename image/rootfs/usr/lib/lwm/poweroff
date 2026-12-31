@@ -1,6 +1,7 @@
 #!/bin/bash
-# Stop the engine, flush the data disk, power off.
+# Stop the engine, flush and trim the data disk, power off.
 pkill -TERM -x dockerd; pkill -TERM -f 'podman system service'
 for i in $(seq 40); do pgrep -x dockerd >/dev/null || pgrep -f 'podman system service' >/dev/null || break; sleep 0.25; done
-sync; mount -o remount,ro /data 2>/dev/null; sync
+sync; timeout 5 fstrim -m 64K /data 2>/dev/null   # lwm-init does this every 10 minutes
+mount -o remount,ro /data 2>/dev/null; sync
 echo o > /proc/sysrq-trigger
