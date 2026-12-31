@@ -15,6 +15,7 @@ mod vm;
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use config::{Config, Machine};
+use forward::{Ports, Published};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -464,36 +465,25 @@ fn rm(name: &str, force: bool) -> Result<()> {
     Ok(())
 }
 
-/// The forwarder's record of published and failed ports; empty before it has written one.
-fn ports_doc(m: &Machine) -> Result<serde_json::Value> {
-    Ok(match std::fs::read(m.sock("ports.json")) {
-        Ok(b) => serde_json::from_slice(&b)?,
-        Err(_) => serde_json::json!({}),
-    })
-}
-
 fn ports(name: &str) -> Result<()> {
     let m = Machine::new(name)?;
     m.config()?;
     if m.pid().is_none() {
         bail!("{name} is not running");
     }
-    let doc = ports_doc(&m)?;
-    let show = |v: &serde_json::Value| {
-        let host = v["host"].as_str().unwrap_or("");
-        let host = if host.starts_with(':') { format!("*{host}") } else { host.to_string() };
-        format!("{:<22} {:<4}", host, v["proto"].as_str().unwrap_or(""))
+    let ports = Ports::read(&m.ports_file())?;
+    let show = |p: &Published| {
+        let host = if p.host.starts_with(':') { format!("*{}", p.host) } else { p.host.clone() };
+        format!("{:<22} {:<4}", host, p.proto)
     };
     println!("{:<22} {:<4} STATUS", "HOST", "PROTO");
-    for v in doc["published"].as_array().into_iter().flatten() {
-        println!("{} published", show(v));
+    for p in &ports.published {
+        println!("{} published", show(p));
     }
-    let mut failed = false;
-    for v in doc["failed"].as_array().into_iter().flatten() {
-        println!("{} FAILED: {}", show(v), v["error"].as_str().unwrap_or(""));
-        failed = true;
+    for p in &ports.failed {
+        println!("{} FAILED: {}", show(p), p.error.as_deref().unwrap_or(""));
     }
-    if failed {
+    if !ports.failed.is_empty() {
         std::process::exit(1);
     }
     Ok(())

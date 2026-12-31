@@ -256,6 +256,10 @@ impl Machine {
     pub fn docker_sock(&self) -> PathBuf {
         self.sock("docker.sock")
     }
+    /// What the forwarder published on the Mac: `forward::Ports`.
+    pub fn ports_file(&self) -> PathBuf {
+        self.sock("ports.json")
+    }
     pub fn pid_file(&self) -> PathBuf {
         self.dir.join("lwm.pid")
     }
