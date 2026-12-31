@@ -274,9 +274,10 @@ pub fn run(m: &Machine) -> Result<()> {
     let img = Image::open(&cfg.image_id)?;
     m.check_socket_paths()?;
     std::fs::create_dir_all(m.run_dir())?;
-    for s in ["exec.sock", "shell.sock", "docker.sock", "ports.json"] {
+    for s in ["exec.sock", "shell.sock", "docker.sock"] {
         let _ = std::fs::remove_file(m.sock(s));
     }
+    let _ = std::fs::remove_file(m.ports_file());
     std::fs::create_dir_all(m.guest_config_dir())?;
     let zone = cfg.effective_timezone();
     std::fs::write(m.guest_config_dir().join("guest.env"), cfg.guest_env(&m.name, zone.as_deref()))?;
@@ -374,7 +375,7 @@ pub fn run(m: &Machine) -> Result<()> {
     }
     if std::env::var_os("LWM_NO_FORWARD").is_none() {
         std::thread::spawn({
-            let f = Forwarder::new(m.docker_sock(), m.sock("gvproxy-api.sock"), m.sock("exec.sock"), m.sock("ports.json"), cfg.expose_all);
+            let f = Forwarder::new(m.docker_sock(), m.sock("gvproxy-api.sock"), m.sock("exec.sock"), m.ports_file(), cfg.expose_all);
             let mm = Machine::new(&m.name).unwrap();
             move || {
                 while !mm.guest_up() {

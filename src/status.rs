@@ -4,7 +4,8 @@ use anyhow::Result;
 use std::time::{Duration, SystemTime};
 
 use crate::config::Machine;
-use crate::{df, engine_ready, ports_doc, upgrade};
+use crate::forward::Ports;
+use crate::{df, engine_ready, upgrade};
 
 /// Print the machine's status. Returns whether its engine answers.
 pub fn show(m: &Machine) -> Result<bool> {
@@ -48,13 +49,12 @@ pub fn show(m: &Machine) -> Result<bool> {
         row("Upgrade", format!("image {} is ready; the next start uses it", upgrade::version(&id)));
     }
     if pid.is_some() {
-        let doc = ports_doc(m)?;
-        let n = |k: &str| doc[k].as_array().map_or(0, Vec::len);
-        let failed = match n("failed") {
+        let ports = Ports::read(&m.ports_file())?;
+        let failed = match ports.failed.len() {
             0 => String::new(),
             f => format!(", {f} FAILED (see `lwm ports {}`)", m.name),
         };
-        row("Ports", format!("{} published{failed}", n("published")));
+        row("Ports", format!("{} published{failed}", ports.published.len()));
     }
     row("Socket", format!("unix://{}", m.docker_sock().display()));
     row("Config", m.config_path().display().to_string());
