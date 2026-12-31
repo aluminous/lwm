@@ -2,6 +2,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+use crate::process;
 use crate::registries::Registries;
 
 /// Per-machine settings, stored as `config.toml` in the machine directory.
@@ -272,14 +273,13 @@ impl Machine {
         std::fs::read_to_string(self.console_log()).map(|s| s.contains("lwm: up")).unwrap_or(false)
     }
 
-    /// PID of the running VM process, if any.
+    /// PID of the running VM process (`lwm __run NAME`), if any. The PID file stays
+    /// behind when the VM exits, so its number may belong to another program by now.
     pub fn pid(&self) -> Option<i32> {
-        let pid: i32 = std::fs::read_to_string(self.pid_file()).ok()?.trim().parse().ok()?;
-        if pid > 0 && unsafe { libc::kill(pid, 0) } == 0 {
-            Some(pid)
-        } else {
-            None
-        }
+        process::from_pid_file(&self.pid_file(), |args| {
+            // any case: on most Macs, `lwm start Dev` and `lwm start dev` are one machine
+            matches!(args, [_, run, name] if run == "__run" && name.eq_ignore_ascii_case(&self.name))
+        })
     }
 
     pub fn check_socket_paths(&self) -> Result<()> {
@@ -311,6 +311,30 @@ mod tests {
 
     fn cfg() -> Config {
         Config::new(2, 2048, 20, "docker", "example.com/image:latest", "id")
+    }
+
+    #[test]
+    fn a_pid_file_counts_only_for_this_machines_vm() {
+        let dir = std::env::temp_dir().join(format!("lwm-pid-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let m = |name: &str| Machine { name: name.into(), dir: dir.clone() };
+        assert_eq!(m("dev").pid(), None);
+
+        // this test: running, but not a VM
+        std::fs::write(m("dev").pid_file(), std::process::id().to_string()).unwrap();
+        assert_eq!(m("dev").pid(), None);
+
+        let mut vm = process::tests::spawn_with_args(&dir, &["__run", "dev"]);
+        let pid = vm.id() as i32;
+        std::fs::write(m("dev").pid_file(), pid.to_string()).unwrap();
+        assert_eq!(m("dev").pid(), Some(pid));
+        assert_eq!(m("Dev").pid(), Some(pid));
+        assert_eq!(m("other").pid(), None);
+
+        vm.kill().unwrap();
+        vm.wait().unwrap();
+        assert_eq!(m("dev").pid(), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(feature = "x86-emulation")]
