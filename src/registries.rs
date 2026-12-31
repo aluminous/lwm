@@ -135,11 +135,8 @@ impl Registries {
         s
     }
 
-    /// Check the settings and write the guest's files under `etc` (replacing it).
+    /// Check the settings and write the guest's files under `etc`.
     pub fn write(&self, engine: &str, etc: &Path) -> Result<()> {
-        if etc.exists() {
-            std::fs::remove_dir_all(etc)?;
-        }
         if self.is_empty() {
             return Ok(());
         }

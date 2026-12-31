@@ -65,7 +65,32 @@ fn watch_gvproxy(gvproxy: i32) -> Result<()> {
     }
 }
 
+/// Whether this is one of the lines that libkrun logs, some as warnings, for each
+/// connection to the guest that closes.
+fn is_noise(target: &str, message: &str) -> bool {
+    target.starts_with("krun_devices::virtio::vsock::")
+        && (message.starts_with("immediately removing proxy: ") || message.starts_with("deferring proxy removal: "))
+}
+
+/// A logger that leaves out `is_noise`.
+struct Quiet(env_logger::Logger);
+
+impl log::Log for Quiet {
+    fn enabled(&self, m: &log::Metadata) -> bool {
+        self.0.enabled(m)
+    }
+    fn log(&self, r: &log::Record) {
+        if self.0.matches(r) && !is_noise(r.target(), &r.args().to_string()) {
+            self.0.log(r);
+        }
+    }
+    fn flush(&self) {
+        self.0.flush();
+    }
+}
+
 /// Log to lwm.log; `level` is 0 (off) to 5 (trace). libkrun logs through the same logger.
+/// From 4 (debug) on, its lines about closed connections are included.
 fn init_log(m: &Machine, level: u32) -> Result<()> {
     let log = std::fs::OpenOptions::new().append(true).create(true).open(m.log_file())?;
     let level = match level {
@@ -76,12 +101,16 @@ fn init_log(m: &Machine, level: u32) -> Result<()> {
         4 => log::LevelFilter::Debug,
         _ => log::LevelFilter::Trace,
     };
-    env_logger::Builder::new()
+    let logger = env_logger::Builder::new()
         .filter_level(level)
         .format_timestamp_micros()
         .target(env_logger::Target::Pipe(Box::new(log)))
-        .try_init()
-        .context("starting the log")
+        .build();
+    let logger: Box<dyn log::Log> =
+        if level >= log::LevelFilter::Debug { Box::new(logger) } else { Box::new(Quiet(logger)) };
+    log::set_boxed_logger(logger).context("starting the log")?;
+    log::set_max_level(level);
+    Ok(())
 }
 
 /// A host directory shared over virtio-fs, with a DAX window of `dax_mib` (0 for none).
@@ -251,9 +280,14 @@ pub fn run(m: &Machine) -> Result<()> {
     std::fs::create_dir_all(m.guest_config_dir())?;
     let zone = cfg.effective_timezone();
     std::fs::write(m.guest_config_dir().join("guest.env"), cfg.guest_env(&m.name, zone.as_deref()))?;
-    cfg.registries.write(&cfg.engine, &m.guest_config_dir().join("etc")).context("[registries] in config.toml")?;
-    // after registries, which clears etc; logged once the logger is running
-    let mac_certs = cfg.trust_mac_certs.then(|| crate::keychain::write(&m.guest_config_dir().join("etc")));
+    // etc is made anew at each boot; the registry settings and the keychain's CAs add to it
+    let etc = m.guest_config_dir().join("etc");
+    if etc.exists() {
+        std::fs::remove_dir_all(&etc)?;
+    }
+    cfg.registries.write(&cfg.engine, &etc).context("[registries] in config.toml")?;
+    // logged once the logger is running
+    let mac_certs = cfg.trust_mac_certs.then(|| crate::keychain::write(&etc));
 
     // Block the stop signals in every thread; one thread waits for them.
     unsafe {
@@ -368,6 +402,15 @@ pub fn run(m: &Machine) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_closed_connections_are_noise() {
+        let muxer = "krun_devices::virtio::vsock::muxer_thread";
+        assert!(is_noise(muxer, "immediately removing proxy: ProxyKey { id: 1 }"));
+        assert!(is_noise("krun_devices::virtio::vsock::muxer", "deferring proxy removal: ProxyKey { id: 1 }"));
+        assert!(!is_noise(muxer, "dropping accepted connection 1: guest RX queue is full"));
+        assert!(!is_noise("lwm::vm", "immediately removing proxy: 1"));
+    }
 
     #[test]
     fn a_leftover_gvproxy_is_known_by_its_pid_file() {

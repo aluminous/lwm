@@ -9,18 +9,20 @@
 
 use anyhow::{bail, Context, Result};
 use log::{info, warn};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use crate::config::{home, list_machines, Config, Machine};
+use crate::config::{home, Config, Machine};
 use crate::image::{self, Image};
 
 const CHECK_EVERY: Duration = Duration::from_secs(24 * 3600);
 const RETRY_EVERY: Duration = Duration::from_secs(3600);
+const PENDING: &str = "next-image";
 
 /// A downloaded image waiting for the next start: the reference it came from, and its id.
 fn pending_file(m: &Machine) -> PathBuf {
-    m.dir.join("next-image")
+    m.dir.join(PENDING)
 }
 /// Id of an image that didn't come up on this machine, so it isn't tried again.
 fn bad_file(m: &Machine) -> PathBuf {
@@ -103,19 +105,39 @@ pub fn fetch(cfg: &Config) -> Result<String> {
     }
 }
 
-/// Remove a replaced image from the cache unless some machine still refers to it.
-pub fn prune(id: &str) {
-    for n in list_machines() {
-        let Ok(m) = Machine::new(&n) else { return };
-        match m.config() {
-            Ok(c) if c.image_id != id => {}
-            _ => return, // in use, or we can't tell
+/// Remove the cached images that no machine uses, now or at its next start.
+pub fn prune() {
+    let root = home();
+    match image::remove_unused(&root, || named_images(&root.join("machines"))) {
+        Ok(ids) => ids.iter().for_each(|id| info!("upgrade: removed image {id}, which no machine uses")),
+        Err(e) => warn!("upgrade: can't clean up old images: {e:#}"),
+    }
+}
+
+/// The ids of the images that the machines in `dir` name. Fails if it can't read one of
+/// them (say, a config.toml with a typo, or on a disk that isn't there now), because an
+/// image left out here is removed.
+fn named_images(dir: &Path) -> Result<Vec<String>> {
+    let mut ids = Vec::new();
+    for e in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
+        let d = e?.path();
+        // follows a symlink, and fails if it leads nowhere
+        if !std::fs::metadata(&d).with_context(|| format!("reading {}", d.display()))?.is_dir() {
+            continue;
         }
-        if std::fs::read_to_string(pending_file(&m)).map(|s| s.contains(id)).unwrap_or(false) {
-            return;
+        let config = d.join("config.toml");
+        match config.symlink_metadata() {
+            Err(e) if e.kind() == ErrorKind::NotFound => {} // not a machine
+            _ => ids.push(Config::load(&config)?.image_id),
+        }
+        let pending = d.join(PENDING);
+        match std::fs::read_to_string(&pending) {
+            Ok(s) => ids.extend(s.trim().split_once('\n').map(|(_, id)| id.to_string())),
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("reading {}", pending.display())),
         }
     }
-    let _ = std::fs::remove_dir_all(home().join("images").join(id));
+    Ok(ids)
 }
 
 /// Runs on its own thread in the VM process.
@@ -132,6 +154,7 @@ pub fn background(m: &Machine) {
                 match check(m, &cfg) {
                     Ok(()) => {
                         let _ = std::fs::write(checked_file(m), "");
+                        prune();
                     }
                     Err(e) => warn!("upgrade: checking {}: {e:#}", cfg.image),
                 }
@@ -151,6 +174,7 @@ fn check(m: &Machine, cfg: &Config) -> Result<()> {
         return Ok(());
     }
     info!("upgrade: downloading a newer {}", cfg.image);
+    let _hold = image::hold(&home())?;
     let id = image::pull(&cfg.image)?;
     std::fs::write(pending_file(m), format!("{}\n{id}\n", cfg.image))?;
     info!("upgrade: image {} is ready; the next start uses it", version(&id));
@@ -188,6 +212,44 @@ mod tests {
         assert!(link.symlink_metadata().unwrap().is_symlink());
         assert_eq!(std::fs::read_to_string(&real).unwrap(), "image_id = \"new\"\ncpus = 4\n");
         assert_eq!(std::fs::metadata(&real).unwrap().permissions().mode() & 0o777, 0o600);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn named_images_are_those_of_every_machine() {
+        let d = std::env::temp_dir().join(format!("lwm-named-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(named_images(&d).is_err());
+        let machine = |name: &str, id: &str| {
+            std::fs::create_dir_all(d.join(name)).unwrap();
+            let config = d.join(name).join("config.toml");
+            Config::new(2, 2048, 20, "docker", "a:latest", id).save(&config).unwrap();
+            config
+        };
+        let names = || {
+            let mut v = named_images(&d)?;
+            v.sort();
+            anyhow::Ok(v.join(" "))
+        };
+        machine("one", "a");
+        machine("two", "b");
+        std::fs::write(d.join("two").join(PENDING), "a:latest\nc\n").unwrap();
+        // neither is a machine
+        std::fs::create_dir(d.join("empty")).unwrap();
+        std::fs::write(d.join(".DS_Store"), "").unwrap();
+        assert_eq!(names().unwrap(), "a b c");
+
+        // a machine it can't read
+        let config = machine("three", "d");
+        assert_eq!(names().unwrap(), "a b c d");
+        std::fs::write(&config, "cpus = ").unwrap();
+        assert!(names().is_err());
+        std::fs::remove_file(&config).unwrap();
+        std::os::unix::fs::symlink(d.join("gone.toml"), &config).unwrap();
+        assert!(names().is_err());
+        std::fs::remove_dir_all(d.join("three")).unwrap();
+        std::os::unix::fs::symlink(d.join("gone"), d.join("three")).unwrap();
+        assert!(names().is_err());
         std::fs::remove_dir_all(&d).unwrap();
     }
 

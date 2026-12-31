@@ -198,6 +198,7 @@ fn init(name: &str, cpus: u8, memory: u32, disk: u64, engine: &str, image: &str,
         bail!("need at least 1 CPU and 1024 MiB");
     }
     m.check_socket_paths()?;
+    let _hold = image::hold(&config::home())?; // until config.toml names the image
     let (image_ref, id) = match image_dir {
         Some(d) => (format!("dir:{}", d.display()), image::import_dir(&d)?),
         None => (image.to_string(), image::pull(image)?),
@@ -236,29 +237,36 @@ fn engine_ready(m: &Machine) -> bool {
     http::request(&m.docker_sock(), "GET", "/_ping", None, Duration::from_secs(2)).ok().map(|r| r.0) == Some(200)
 }
 
-/// Switch to `id` and start; go back to the current image if it doesn't come up.
-fn start_with(m: &Machine, cfg: &Config, id: &str) -> Result<()> {
+/// Switch to `id` and start; go back to the current image if it doesn't come up. `hold`
+/// keeps both images until it's clear which one the machine uses.
+fn start_with(m: &Machine, cfg: &Config, id: &str, hold: image::Hold) -> Result<()> {
     let (old, new) = (upgrade::version(&cfg.image_id), upgrade::version(id));
     eprintln!("upgrading {} from image {old} to {new}", m.name);
     upgrade::set_image(m, id)?;
     upgrade::clear_pending(m);
     let Err(e) = boot(m, true) else {
-        upgrade::prune(&cfg.image_id);
+        drop(hold);
+        upgrade::prune();
         return Ok(());
     };
     eprintln!("lwm: image {new} did not start: {e:#}");
+    eprintln!("lwm: its log will be in {}", m.old_log_file().display());
     eprintln!("lwm: going back to image {old}");
     upgrade::mark_bad(m, id);
     upgrade::set_image(m, &cfg.image_id)?;
-    upgrade::prune(id);
+    drop(hold);
+    upgrade::prune();
     boot(m, false)
 }
 
 fn upgrade(name: &str) -> Result<()> {
     let m = Machine::new(name)?;
     let cfg = m.config()?;
+    let hold = image::hold(&config::home())?;
     let id = upgrade::fetch(&cfg)?;
     if id == cfg.image_id {
+        drop(hold);
+        upgrade::prune();
         eprintln!("{name} already has the newest image ({})", upgrade::version(&id));
         return Ok(());
     }
@@ -270,7 +278,7 @@ fn upgrade(name: &str) -> Result<()> {
     if running {
         stop(&m)?;
     }
-    start_with(&m, &cfg, &id)?;
+    start_with(&m, &cfg, &id, hold)?;
     // started even if it was stopped, to be sure the new image works
     if !running {
         stop(&m)?;
@@ -292,12 +300,13 @@ fn start(name: &str, foreground: bool) -> Result<()> {
     }
     vm::find_gvproxy(&cfg)?;
     if foreground {
+        new_log(&m);
         let exe = std::env::current_exe()?;
         let err = Command::new(exe).args(["__run", name]).exec();
         bail!("exec: {err}");
     }
     match upgrade::pending(&m, &cfg) {
-        Some(id) => start_with(&m, &cfg, &id),
+        Some(id) => start_with(&m, &cfg, &id, image::hold(&config::home())?),
         None => boot(&m, false),
     }
 }
@@ -323,8 +332,14 @@ fn boot(m: &Machine, cleanup: bool) -> Result<()> {
     r
 }
 
+/// Each boot gets its own lwm.log. The one before it stays, as it may tell why a VM is gone.
+fn new_log(m: &Machine) {
+    let _ = std::fs::rename(m.log_file(), m.old_log_file());
+}
+
 fn spawn_vm(m: &Machine) -> Result<Child> {
     let exe = std::env::current_exe()?;
+    new_log(m);
     let log = std::fs::OpenOptions::new().append(true).create(true).open(m.log_file())?;
     let mut cmd = Command::new(exe);
     cmd.args(["__run", &m.name]).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
@@ -437,6 +452,7 @@ fn rm(name: &str, force: bool) -> Result<()> {
         stop(&m)?;
     }
     std::fs::remove_dir_all(&m.dir)?;
+    upgrade::prune();
     if which("docker") {
         let _ = Command::new("docker")
             .args(["context", "rm", "-f", &format!("lwm-{name}")])
