@@ -66,12 +66,18 @@ if [ "$RECLAIM" = 1 ]; then
   # up to 2 s while it's read back. So start with 64 MiB, and ask for twice as much after each
   # pass whose files stayed out. When over a quarter was read back, start again at 64 MiB, and
   # leave out the compaction: it only helps when much was freed.
+  # Never ask for more than 256 MiB. The size would otherwise double until one pass drops nearly
+  # everything that is left, and the pass before it gives no warning: little of it comes back.
+  # The multi-gen LRU counts a file as not used lately however often it is read, so a pass would
+  # drop files in use as well. The classic LRU keeps those on its active list.
+  [ ! -w /sys/kernel/mm/lru_gen/enabled ] || echo n > /sys/kernel/mm/lru_gen/enabled
   (refaults() { awk '/^workingset_refault_file /{print int($2 / 256)}' /proc/vmstat; }   # MiB since boot
    size=32 seen=$(refaults)
    while sleep "$RECLAIM_INTERVAL"; do
      now=$(refaults) busy=0
      if [ $((now - seen)) -gt $((size / 4 + 16)) ]; then busy=1 size=64
      elif [ $((now - seen)) -le $((size / 16 + 16)) ]; then size=$((size * 2)); fi
+     [ $size -le 256 ] || size=256
      cold=$(awk '/^inactive_file /{print int($2 / 1048576)}' /sys/fs/cgroup/memory.stat)
      [ $size -le $cold ] || size=$cold
      [ $size -ge 32 ] || size=32
