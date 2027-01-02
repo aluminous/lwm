@@ -33,11 +33,6 @@ pub struct Config {
     /// Host directories shared into the guest at the same path.
     #[serde(default = "default_mounts")]
     pub mounts: Vec<Mount>,
-    /// virtio-fs DAX window per mount, in MiB (0 disables DAX). With DAX, file
-    /// pages read through a mount stay in the macOS page cache, not in guest RAM.
-    /// Each GiB of window costs the guest about 16 MiB of page metadata.
-    #[serde(default = "default_dax")]
-    pub dax_mib: u64,
     #[serde(default)]
     pub memory: MemoryConfig,
     /// Publish ports bound to all addresses in the guest (`-p 8080:80`) on all of the
@@ -118,9 +113,6 @@ fn default_true() -> bool {
 fn default_timezone() -> String {
     "local".into()
 }
-fn default_dax() -> u64 {
-    512
-}
 fn default_log_level() -> u32 {
     3
 }
@@ -193,6 +185,8 @@ fn ignored_settings(text: &str) -> Vec<String> {
             let place = tables.iter().find(|(_, known, ..)| known.contains(&key.as_str()));
             if let Some((.., there)) = place {
                 out.push(format!("{key}{here} does nothing; move it {there}"));
+            } else if key == "dax_mib" && here.is_empty() {
+                // older versions wrote it into every config.toml, so it isn't a typo
             } else if key != "x86_emulation" {
                 out.push(format!("there is no setting {key}{here}"));
             } else if value.as_bool() != Some(false) {
@@ -218,7 +212,6 @@ impl Config {
             timezone: default_timezone(),
             trust_mac_certs: true,
             mounts: default_mounts(),
-            dax_mib: default_dax(),
             memory: MemoryConfig::default(),
             expose_all: false,
             registries: Registries::default(),
@@ -451,7 +444,7 @@ mod tests {
 
     #[test]
     fn ignored_settings_are_named() {
-        let t = "reclaim = false\ntimezon = \"UTC\"\n\
+        let t = "reclaim = false\ntimezon = \"UTC\"\ndax_mib = 512\n\
                  [[mounts]]\nhost = \"/a\"\n[[mounts]]\nhost = \"/b\"\nreadonly = true\n\
                  [memory]\nreclaim = true\ntrust_mac_certs = false\n\
                  [registries]\nmirror = 1\n[registries.mirrors]\n\"any.host\" = []\n";

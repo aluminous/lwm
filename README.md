@@ -34,15 +34,12 @@ lwm aims for the smallest idle memory a container VM can have on macOS:
   granularity. libkrun's REPLACE mode swaps freed 2 MiB blocks for fresh memory,
   and a patched device returns smaller blocks with `MADV_FREE_REUSABLE`.
   Periodic `memory.reclaim` and compaction in the guest keep the free blocks
-  coming.
-- **Host files stay in the host page cache.** virtio-fs mounts use DAX, so files
-  read through `/Users` are mapped from macOS's page cache instead of being
-  copied into guest RAM.
+  coming. Files read through `/Users` are cached in guest memory like any others,
+  and are dropped the same way.
 
 On a 4 GiB machine running dockerd, `top` shows about 730 MB for the VM
-process when idle (about 840 MB with 2 GiB DAX windows on all three default
-mounts; the default is now 512 MiB). Measurements behind these choices are in
-the `krun-lite` notes this project grew out of.
+process when idle. Measurements behind these choices are in the `krun-lite`
+notes this project grew out of.
 
 ## Commands
 
@@ -63,10 +60,10 @@ the `krun-lite` notes this project grew out of.
 | `lwm rm [NAME]` | delete a machine and its data |
 
 Settings live in `~/.local/share/lwm/machines/NAME/config.toml` (or under
-`$LWM_HOME`): CPUs, memory, mounts, DAX window size, x86 emulation, timezone,
-certificate trust, registries, and the memory-return knobs. They apply on the
-next start, which warns about settings it doesn't know or that are in the wrong
-table. The path of a shared folder can't have spaces in it.
+`$LWM_HOME`): CPUs, memory, mounts, x86 emulation, timezone, certificate trust,
+registries, and the memory-return knobs. They apply on the next start, which warns
+about settings it doesn't know or that are in the wrong table. The path of a shared
+folder can't have spaces in it.
 
 ## Pulling images behind a custom CA
 

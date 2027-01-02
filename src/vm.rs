@@ -113,13 +113,12 @@ fn init_log(m: &Machine, level: u32) -> Result<()> {
     Ok(())
 }
 
-/// A host directory shared over virtio-fs, with a DAX window of `dax_mib` (0 for none).
-fn share(tag: &str, host: &Path, read_only: bool, dax_mib: u64) -> Result<FsDevice<'static>> {
+/// A host directory shared over virtio-fs. It has no DAX window: on macOS, libkrun 2.0.0
+/// never connects these devices to the thread that maps files into the guest, so every
+/// mapping would fail with ENOSYS, and the window would only cost the guest memory.
+fn share(tag: &str, host: &Path, read_only: bool) -> Result<FsDevice<'static>> {
     let mut fs = if read_only { FsDevice::new_read_only(tag, host)? } else { FsDevice::new(tag, host)? };
     fs.set_permission_semantics(PermissionSemantics::LinuxSimplified)?;
-    if dax_mib > 0 {
-        fs.set_dax_window_size(dax_mib << 20);
-    }
     Ok(fs)
 }
 
@@ -332,14 +331,14 @@ pub fn run(m: &Machine) -> Result<()> {
     console.add_inout_port("", None, Some(console_log.as_fd()), Some(&TermSize { cols: 0, rows: 0 }))?;
     devices.add(console.build()?);
 
-    devices.add(share("lwm-config", &m.guest_config_dir(), true, 0).context("config share")?);
+    devices.add(share("lwm-config", &m.guest_config_dir(), true).context("config share")?);
     for (i, mnt) in cfg.mounts.iter().enumerate() {
         let host = Path::new(&mnt.host);
         if !host.is_dir() {
             warn!("mount {} does not exist; skipping", mnt.host);
             continue;
         }
-        devices.add(share(&format!("m{i}"), host, mnt.read_only, cfg.dax_mib).with_context(|| format!("mount {}", mnt.host))?);
+        devices.add(share(&format!("m{i}"), host, mnt.read_only).with_context(|| format!("mount {}", mnt.host))?);
     }
 
     // vda: the shared read-only root; vdb: this machine's data disk
