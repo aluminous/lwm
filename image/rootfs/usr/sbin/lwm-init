@@ -62,9 +62,29 @@ if [ "$RECLAIM" = 1 ]; then
   # Ask only for the file cache that wasn't used lately. The kernel retries until it has freed
   # the amount asked for, so more than there is (it was 64G) keeps evicting files in use, and
   # the programs that need them hang for 10 s or longer.
-  (while :; do sleep "$RECLAIM_INTERVAL"
-     awk '/^inactive_file /{print $2}' /sys/fs/cgroup/memory.stat > /sys/fs/cgroup/memory.reclaim
-     echo 1 > /proc/sys/vm/compact_memory; done) > /dev/null 2>&1 &
+  # On a busy machine even that is mostly in use: a pass that drops 1 GB stalls everything for
+  # up to 2 s while it's read back. So start with 64 MiB, and ask for twice as much after each
+  # pass whose files stayed out. When over a quarter was read back, start again at 64 MiB, and
+  # leave out the compaction: it only helps when much was freed.
+  # Never ask for more than 256 MiB. The size would otherwise double until one pass drops nearly
+  # everything that is left, and the pass before it gives no warning: little of it comes back.
+  # The multi-gen LRU counts a file as not used lately however often it is read, so a pass would
+  # drop files in use as well. The classic LRU keeps those on its active list.
+  [ ! -w /sys/kernel/mm/lru_gen/enabled ] || echo n > /sys/kernel/mm/lru_gen/enabled
+  (refaults() { awk '/^workingset_refault_file /{print int($2 / 256)}' /proc/vmstat; }   # MiB since boot
+   size=32 seen=$(refaults)
+   while sleep "$RECLAIM_INTERVAL"; do
+     now=$(refaults) busy=0
+     if [ $((now - seen)) -gt $((size / 4 + 16)) ]; then busy=1 size=64
+     elif [ $((now - seen)) -le $((size / 16 + 16)) ]; then size=$((size * 2)); fi
+     [ $size -le 256 ] || size=256
+     cold=$(awk '/^inactive_file /{print int($2 / 1048576)}' /sys/fs/cgroup/memory.stat)
+     [ $size -le $cold ] || size=$cold
+     [ $size -ge 32 ] || size=32
+     seen=$now
+     echo "$((size < cold ? size : cold))M" > /sys/fs/cgroup/memory.reclaim
+     [ $busy = 1 ] || echo 1 > /proc/sys/vm/compact_memory
+   done) > /dev/null 2>&1 &
 fi
 
 # disk: give the space of deleted files back to the Mac, by punching holes in the disk file.
